@@ -708,22 +708,23 @@ dialog#dialog::backdrop{background:rgba(15,23,42,.5)}
 
 /* Research (#eagle compare/report/summary) */
 .rs-shell{height:100%;display:flex;flex-direction:column;min-height:0;min-width:0}
-.rs-accounts-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:14px}
+.rs-accounts-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 268px;gap:12px}
 .rs-main,.rs-side{min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px}
 .rs-side-scroll{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
 .rs-table-card{flex:1;min-height:0;display:flex;flex-direction:column;padding:0;overflow:hidden}
 .rs-table-scroll{flex:1;min-height:0;overflow:auto}
-.rs-table{width:100%;border-collapse:collapse;font-size:13px;min-width:820px}
-.rs-table th,.rs-table td{padding:10px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle}
-.rs-table th{position:sticky;top:0;background:var(--surface-2);font-size:12px;font-weight:600;color:var(--muted);z-index:1;white-space:nowrap}
+.rs-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.rs-table th,.rs-table td{padding:9px 7px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle}
+.rs-table th{position:sticky;top:0;background:var(--surface-2);font-size:11.5px;font-weight:600;color:var(--muted);z-index:1;white-space:nowrap}
+.rs-table td.num{white-space:nowrap}
 .rs-table tr:hover td{background:var(--surface-2)}
-.rs-acc-cell{display:flex;align-items:center;gap:8px;min-width:140px}
-.rs-acc-img{width:30px;height:30px;border-radius:50%;object-fit:cover;flex:none;border:1px solid var(--border)}
-.rs-rate-wrap{display:flex;align-items:center;gap:6px;white-space:nowrap}
-.rs-rate-bar{width:46px;height:6px;border-radius:99px;background:var(--surface-3);overflow:hidden}
+.rs-acc-cell{display:flex;align-items:center;gap:7px;min-width:120px;max-width:190px}
+.rs-acc-img{width:28px;height:28px;border-radius:50%;object-fit:cover;flex:none;border:1px solid var(--border)}
+.rs-rate-wrap{display:flex;align-items:center;gap:5px;white-space:nowrap}
+.rs-rate-bar{width:38px;height:6px;border-radius:99px;background:var(--surface-3);overflow:hidden;flex:none}
 .rs-rate-bar i{display:block;height:100%;background:var(--primary)}
-.rs-mini-seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
-.rs-mini-seg button{border:0;background:var(--surface);padding:3px 7px;font-size:11.5px;color:var(--muted)}
+.rs-mini-seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;flex:none}
+.rs-mini-seg button{border:0;background:var(--surface);padding:3px 6px;font-size:11.5px;color:var(--muted);white-space:nowrap}
 .rs-mini-seg button.on{background:var(--primary);color:#fff;font-weight:600}
 .rs-progress-track{height:8px;border-radius:99px;background:var(--surface-3);overflow:hidden}
 .rs-progress-track i{display:block;height:100%;background:var(--primary)}
@@ -744,7 +745,8 @@ dialog#dialog::backdrop{background:rgba(15,23,42,.5)}
 .rs-kpi b{display:block;font-size:19px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums}
 .rs-kpi small{font-size:11.5px;color:var(--muted)}
 .rs-data-table{width:100%;border-collapse:collapse;font-size:13px}
-.rs-data-table th,.rs-data-table td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+.rs-data-table th,.rs-data-table td{padding:9px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle}
+.rs-data-table th,.rs-data-table td.num,.rs-data-table td.nw{white-space:nowrap}
 .rs-data-table th{font-size:12px;font-weight:600;color:var(--muted);background:var(--surface-2)}
 .rs-pair-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .rs-pair-card{border:1px solid var(--border);border-radius:9px;padding:12px;background:var(--surface-2);display:flex;flex-direction:column;gap:7px}
@@ -761,7 +763,7 @@ dialog#dialog::backdrop{background:rgba(15,23,42,.5)}
   .app-shell{grid-template-columns:72px minmax(0,1fr) 316px;padding:10px;gap:10px}
   .vb-cols{grid-template-columns:236px minmax(0,1fr) 300px;gap:10px}
   .th-body{grid-template-columns:minmax(0,1fr) minmax(330px,0.95fr);gap:12px}
-  .rs-accounts-grid{grid-template-columns:minmax(0,1fr) 268px;gap:12px}
+  .rs-accounts-grid{grid-template-columns:minmax(0,1fr) 244px;gap:10px}
   .rs-report-grid{grid-template-columns:156px minmax(0,1fr);gap:12px}
   .rs-pair-grid{grid-template-columns:1fr}
 }

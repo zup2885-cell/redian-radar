@@ -171,7 +171,9 @@ def topic_card(topic, videos):
     return dict(id=topic['id'], title=doc['title'], one=doc['title'], source='我的选题',
                 angle=doc.get('angle', ''), opening=doc.get('opening', ''), why=doc.get('reason', ''),
                 videos=refs, url=refs[0]['url'] if refs else '', fav=True, saved_id=topic['id'],
-                date=topic['created_at'][:10], source_ids=topic['source_ids'], stage=topic['stage'])
+                date=topic['created_at'][:10], source_ids=topic['source_ids'], stage=topic['stage'],
+                published_url=topic.get('published_url', ''), result_notes=topic.get('result_notes', ''),
+                document=doc)
 
 
 def accounts(db, pid):
@@ -271,6 +273,7 @@ def all_data(db, pid):
     project_id=prefs(db,pid).get('project_id')
     project=next((t for t in saved if t['id']==project_id),None)
     return dict(ok=True,profile_id=pid,ip=dict(name=p['name'],stage=p['field']),
+        persona=identity(db,pid),
         monitor=dict(own_metrics(db,pid),creator_count=len(creators),video_count=len(videos),
                      comment_count=sum(v['sample_count'] for v in videos)),
         topics=topics,pool=cards,library=videos,accounts=creators,hots=hot_items(db,pid,radar.today()),
@@ -333,7 +336,7 @@ def read(db, route, query, job):
         import weekly
         videos = library(db, pid)
         analytics = studio_analytics.build(db, pid, accounts(db, pid), videos, query.get('range', '0'))
-        return dict(ok=True, videos=videos, **analytics,
+        return dict(ok=True, videos=videos, range_days=int(query.get('range', '0')), **analytics,
             available_categories=available_categories(db, pid),
             weekly_current=weekly.summary(db, pid, 'current'),
             weekly_previous=weekly.summary(db, pid, 'previous'),

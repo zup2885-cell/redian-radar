@@ -2,7 +2,13 @@
   'use strict';
 
   const C4 = ['#F3A2B6', '#F5C66E', '#B7A3F0', '#8ED7B4'];
-  const STAGES = ['候选', '准备拍', '已拍', '已发'];
+  const STAGE_MAP = {
+    draft: '待筛选',
+    ready: '准备拍',
+    producing: '制作中',
+    published: '已发布',
+    reviewed: '已复盘',
+  };
   const INTENT_META = {
     question: { label: '提问/求推荐', color: '#3557d6' },
     praise: { label: '认可/共鸣', color: '#176944' },
@@ -63,6 +69,10 @@
       .replace(/'/g, '&#39;');
   }
 
+  function stageLabel(stage) {
+    return STAGE_MAP[stage] || stage || '待筛选';
+  }
+
   function fmtNum(val) {
     if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) return '—';
     const n = Number(val);
@@ -95,6 +105,12 @@
   function shortText(val, max = 60) {
     const s = String(val || '').replace(/\s+/g, ' ').trim();
     return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  }
+
+  function shortDate(val) {
+    const s = String(val || '').trim();
+    if (!s) return '—';
+    return s.slice(0, 10);
   }
 
   function makeInitialAvatar(name) {
@@ -180,10 +196,14 @@
     if (!intent || !intent.total) {
       return '<div class="muted">暂无评论样本可统计情绪与意图分布</div>';
     }
+    const otherPct = intent.other_pct != null
+      ? Number(intent.other_pct)
+      : Math.round((Number(intent.other || 0) * 1000) / intent.total) / 10;
+    const pctFor = (k) => (k === 'other' ? otherPct : Number(intent[`${k}_pct`] || 0));
     const parts = ['question', 'praise', 'critique', 'other'];
     const barHtml = parts
       .map((k) => {
-        const pct = Number(intent[`${k}_pct`] || 0);
+        const pct = pctFor(k);
         if (pct <= 0) return '';
         return `<i style="width:${pct}%;background:${INTENT_META[k].color}" title="${INTENT_META[k].label} ${pct}%"></i>`;
       })
@@ -191,7 +211,7 @@
     const legendHtml = parts
       .map((k) => {
         const count = Number(intent[k] || 0);
-        const pct = Number(intent[`${k}_pct`] || 0);
+        const pct = pctFor(k);
         return `<span><i style="background:${INTENT_META[k].color}"></i>${INTENT_META[k].label} <b class="num">${count}</b> (${pct}%)</span>`;
       })
       .join('');
@@ -201,7 +221,7 @@
   function renderEagleTabs(active) {
     const all = S.all || {};
     const home = S.home || {};
-    const libCount = Array.isArray(all.library) ? all.library.length : 0;
+    const libCount = Array.isArray(all.pool) ? all.pool.length : 0;
     const pendingNotes = Array.isArray(home.notes) ? home.notes.filter((n) => !n.done).length : 0;
     const accountCount = Array.isArray(all.accounts) ? all.accounts.length : (S.monitor?.creator_count || 0);
     const tabs = [
@@ -253,7 +273,7 @@
     const img = document.getElementById('railAvatarImg');
     const btn = document.getElementById('ipBtn');
     const persona = (S.all && S.all.persona) || (S.all && S.all.ip) || {};
-    const name = persona['IP名称'] || '阿祖';
+    const name = persona['IP名称'] || persona.name || '阿祖';
     if (img) {
       img.src = makeInitialAvatar(name);
       img.alt = name;
@@ -418,7 +438,7 @@
           ${ips
             .map((p) => {
               const isCur = p.id === currentId;
-              const pill = p.id === 'legacy' && (!p['内容支柱'] || /选车|试驾|汽车/.test(p['一句话定位'] || '')) ? '汽车预设' : '通用赛道';
+              const pill = p.is_auto_track !== false ? '汽车预设' : '通用赛道';
               return `<div class="done-item">
                 <label style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;cursor:pointer;border:0;padding:0;background:none">
                   <input type="radio" name="ipPick" value="${esc(p.id)}" ${isCur ? 'checked' : ''}>
@@ -500,7 +520,10 @@
       });
       try {
         if (mode === 'create') {
-          await api('/api/studio/ips', 'POST', payload);
+          const created = await api('/api/studio/ips', 'POST', payload);
+          if (created && created.id) {
+            await api('/api/studio/ips/current', 'POST', { id: created.id });
+          }
           toast('已创建并切换到新 IP');
         } else {
           await api(`/api/studio/ips/${encodeURIComponent(editId)}`, 'PATCH', payload);
@@ -527,36 +550,46 @@
       const acc = ownRes.account || {};
       const metrics = ownRes.metrics || snapRes.metrics || {};
       const items = snapRes.items || [];
+      const hasBoundId = Boolean(acc.account_id);
+
       openModal(`
         <h2>我的账号数据同步与导入</h2>
         <div class="stats-3" style="margin-bottom:12px">
-          <div class="stat-tile"><b class="num">${fmtNum(acc.followers ?? metrics.followers)}</b><small>当前粉丝数</small></div>
-          <div class="stat-tile"><b class="num">${fmtSigned(metrics.net_growth_7d)}</b><small>近 7 天净增</small></div>
-          <div class="stat-tile"><b class="num">${fmtNum(acc.recent_7d_posts ?? metrics.recent_7d_posts)}</b><small>近 7 天发片</small></div>
+          <div class="stat-tile"><b class="num">${fmtNum(acc.followers ?? metrics.fans)}</b><small>当前粉丝数</small></div>
+          <div class="stat-tile"><b class="num">${fmtSigned(metrics.week)}</b><small>近 7 天净增</small></div>
+          <div class="stat-tile"><b class="num">${fmtNum(acc.recent_7d_posts)}</b><small>近 7 天发片</small></div>
         </div>
         <form id="ownBindForm" class="card form" style="margin-bottom:12px">
           <div style="font-weight:700">1. 绑定抖音主页（支持公开主页同步）</div>
           <div class="form-grid">
-            <label class="stack">账号昵称<input class="inp" name="nickname" value="${esc(acc.nickname || S.all?.persona?.['IP名称'] || '')}" placeholder="例如：阿祖说车"></label>
-            <label class="stack">抖音号 / 唯一标识<input class="inp" name="douyin_id" value="${esc(acc.douyin_id || '')}" placeholder="例如：azu123"></label>
+            <label class="stack">账号昵称 *<input class="inp" name="name" value="${esc(acc.name || S.all?.persona?.['IP名称'] || '')}" required placeholder="例如：阿祖说车"></label>
+            <label class="stack">抖音号（字母/数字/._-）*
+              <input class="inp" name="account_id" value="${esc(acc.account_id || '')}" ${hasBoundId ? 'readonly' : 'required'} placeholder="例如：azu123">
+            </label>
           </div>
-          <label class="stack">抖音主页链接
-            <input class="inp" name="homepage_url" value="${esc(acc.homepage_url || S.all?.persona?.['主页链接'] || '')}" placeholder="https://www.douyin.com/user/MS4wLjABAAAA...">
-          </label>
+          <div class="form-grid">
+            <label class="stack">计划赛道<input class="inp" name="track" value="${esc(acc.track || S.all?.persona?.['一句话定位'] || '')}" placeholder="例如：AI效率工具 / 汽车评测"></label>
+            <label class="stack">抖音主页链接
+              <input class="inp" name="homepage_url" value="${esc(acc.homepage_url || S.all?.persona?.['主页链接'] || '')}" placeholder="https://www.douyin.com/user/MS4wLjABAAAA...">
+            </label>
+          </div>
+          ${hasBoundId ? '<div class="muted">当前 IP 方向已绑定该抖音号（不可混用账号；如需更换请新建另一个 IP 方向）。</div>' : ''}
           <div class="actions" style="margin-top:0">
-            <button type="button" class="btn secondary" id="syncOwnPublicBtn">同步公开主页粉丝与近7天发片</button>
+            <button type="button" class="btn secondary" id="syncOwnPublicBtn" ${!acc.homepage_url ? 'disabled' : ''}>同步公开主页粉丝与近7天发片</button>
             <button type="submit" class="btn">保存绑定信息</button>
           </div>
         </form>
 
         <div class="card form" style="margin-bottom:12px">
           <div style="font-weight:700">2. 导入抖音数据中心「粉丝数据」Excel（纯本地解析）</div>
-          <p class="muted" style="margin:0">选择从抖音创作者中心导出的「粉丝数据」<code>.xlsx</code> 文件（含日期、总粉丝量、粉丝净增、吸粉量、脱粉量、回访粉丝量）。</p>
-          <div class="row" style="flex-wrap:wrap">
-            <input type="file" id="xlsxFileInput" accept=".xlsx,.xlsm" class="inp" style="flex:1">
-            <button type="button" class="btn" id="previewXlsxBtn">解析预览</button>
-          </div>
-          <div id="xlsxPreviewBox"></div>
+          ${hasBoundId
+            ? `<p class="muted" style="margin:0">选择从抖音创作者中心导出的「粉丝数据」<code>.xlsx</code> 文件（含日期、总粉丝量、粉丝净增、吸粉量、脱粉量、回访粉丝量）。</p>
+              <div class="row" style="flex-wrap:wrap">
+                <input type="file" id="xlsxFileInput" accept=".xlsx,.xlsm" class="inp" style="flex:1">
+                <button type="button" class="btn" id="previewXlsxBtn">解析预览</button>
+              </div>
+              <div id="xlsxPreviewBox"></div>`
+            : '<div class="banner warn">请先在上方填写并保存「抖音号」和「账号昵称」，然后再导入粉丝数据 Excel。</div>'}
         </div>
 
         <form id="manualSnapForm" class="card form">
@@ -577,11 +610,12 @@
         const fd = new FormData(ev.currentTarget);
         try {
           await api('/api/studio/own-account/bind', 'POST', {
-            nickname: String(fd.get('nickname') || '').trim(),
-            douyin_id: String(fd.get('douyin_id') || '').trim(),
+            name: String(fd.get('name') || '').trim(),
+            account_id: String(fd.get('account_id') || '').trim(),
+            track: String(fd.get('track') || '').trim(),
             homepage_url: String(fd.get('homepage_url') || '').trim(),
           });
-          await loadAll();
+          await loadAll(true);
           toast('账号绑定已保存');
           openOwnAccountModal();
         } catch (err) {
@@ -614,21 +648,24 @@
           const bytes = new Uint8Array(buf);
           for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
           parsedBase64 = btoa(bin);
-          const pre = await api('/api/studio/own-account/preview', 'POST', {
-            filename: file.name,
-            content_base64: parsedBase64,
+          const preRes = await api('/api/studio/own-account/preview', 'POST', {
+            account_id: acc.account_id,
+            file_base64: parsedBase64,
+            confirmed_account: true,
           });
+          const pre = preRes.preview || preRes;
           box.innerHTML = `<div class="banner" style="margin-top:6px">
-            <div>解析成功：共 <b>${pre.count}</b> 天数据（${esc(pre.start_day || '')} ~ ${esc(pre.end_day || '')}），最新总粉丝 <b>${fmtNum(pre.latest_fans)}</b></div>
+            <div>解析成功：共 <b>${pre.count}</b> 天数据（${esc(pre.start || '')} ~ ${esc(pre.end || '')}），最新总粉丝 <b>${fmtNum(pre.fans)}</b>，净增 <b>${fmtSigned(pre.net)}</b></div>
             <button type="button" class="btn sm" id="confirmImportXlsxBtn">确认导入并更新</button>
           </div>`;
           document.getElementById('confirmImportXlsxBtn')?.addEventListener('click', async () => {
             try {
               await api('/api/studio/own-account/import', 'POST', {
-                filename: file.name,
-                content_base64: parsedBase64,
+                account_id: acc.account_id,
+                file_base64: parsedBase64,
+                confirmed_account: true,
               });
-              await loadAll();
+              await loadAll(true);
               toast('粉丝数据导入完成');
               openOwnAccountModal();
             } catch (err) {
@@ -648,7 +685,7 @@
             day: String(fd.get('day') || '').trim(),
             fans: Number(fd.get('fans')),
           });
-          await loadAll();
+          await loadAll(true);
           toast('已记录今日粉丝数');
           openOwnAccountModal();
         } catch (err) {
@@ -668,17 +705,27 @@
         api('/api/workbench/qovia-status'),
         api('/api/studio/all'),
       ]);
-      const conn = allRes.connection || {};
-      const challenge = conn.douyin_challenge || conn.challenge || '';
+      const qConnected = Boolean(qRes.douyin && qRes.xingtu);
+      const qPartial = Boolean(qRes.douyin || qRes.xingtu) && !qConnected;
+      const vidAcc = allRes.track_hot?.video_account || {};
+      const dyStatus = allRes.video_breakdown?.capabilities?.douyin_status || vidAcc.status || 'NEED_LOGIN';
+      const dyLogged = Boolean(vidAcc.logged_in || dyStatus === 'ready');
+      const challengeMsg = dyStatus === 'PLATFORM_BLOCKED' || dyStatus === 'NEED_LOGIN'
+        ? (vidAcc.message || allRes.video_breakdown?.capabilities?.douyin_message || '')
+        : '';
+
       openModal(`
         <h2>抓取与 Qovia 数据连接</h2>
         <div class="card form" style="margin-bottom:12px">
-          <div class="row"><b>Qovia 播放量 / 完播率通道</b><span class="badge ${qRes.connected ? 'ok' : 'warn'}">${qRes.connected ? '已连通' : '未配置 / 待重试'}</span></div>
-          <div class="muted">${esc(qRes.message || (qRes.connected ? '可自动回填播放量与完播率。' : '未连接 Qovia 时仅展示本地真实采集的赞、评、藏、转与视频时长，不会伪造播放量。'))}</div>
+          <div class="row">
+            <b>Qovia 播放量 / 完播率通道</b>
+            <span class="badge ${qConnected ? 'ok' : (qPartial ? 'info' : 'warn')}">${qConnected ? '已全连通' : (qPartial ? '部分连通' : '未配置')}</span>
+          </div>
+          <div class="muted">${qConnected ? '抖音数据与星图密钥已就绪，可自动回填播放量与完播率。' : '密钥安全保存在本机钥匙串中。未连通 Qovia 时仅展示真实采集的赞、评、藏、转与时长，绝不伪造播放量。'}</div>
           <form id="qoviaKeysForm" class="form">
             <div class="form-grid">
-              <label class="stack">App Key<input class="inp" name="app_key" placeholder="填写新 App Key（留空保持不变）"></label>
-              <label class="stack">App Secret<input class="inp" name="app_secret" type="password" placeholder="填写新 Secret"></label>
+              <label class="stack">抖音数据 Key（${qRes.douyin ? '已配置' : '未配置'}）<input class="inp" name="douyin" type="password" placeholder="填写新 Key（留空保持不变）"></label>
+              <label class="stack">星图播放完播 Key（${qRes.xingtu ? '已配置' : '未配置'}）<input class="inp" name="xingtu" type="password" placeholder="填写新 Key（留空保持不变）"></label>
             </div>
             <div class="actions" style="margin-top:0">
               <button type="button" class="btn secondary" id="retryQoviaJobsBtn">重试待补录任务</button>
@@ -688,8 +735,8 @@
         </div>
 
         <div class="card form">
-          <div class="row"><b>抖音公开抓取状态</b><span class="badge ${conn.douyin_logged_in ? 'ok' : 'warn'}">${conn.douyin_logged_in ? '登录态可用' : '建议检查登录'}</span></div>
-          ${challenge ? `<div class="banner warn"><div>最近遇到平台验证：${esc(challenge)}</div><button type="button" class="btn sm" id="retryChallengeBtn">验证后继续搜</button></div>` : ''}
+          <div class="row"><b>抖音公开抓取状态</b><span class="badge ${dyLogged ? 'ok' : 'warn'}">${dyLogged ? '登录态可用' : esc(dyStatus)}</span></div>
+          ${challengeMsg ? `<div class="banner warn"><div>${esc(challengeMsg)}</div><button type="button" class="btn sm" id="retryChallengeBtn">打开验证窗口</button></div>` : ''}
           <div class="actions" style="margin-top:0">
             <button type="button" class="btn secondary" id="loginDouyinBtn">打开抖音登录窗口</button>
             <button type="button" class="btn" id="grabNowBtn">立即后台抓取一次</button>
@@ -703,12 +750,11 @@
       document.getElementById('qoviaKeysForm')?.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const fd = new FormData(ev.currentTarget);
+        const douyin = String(fd.get('douyin') || '').trim();
+        const xingtu = String(fd.get('xingtu') || '').trim();
         try {
-          await api('/api/workbench/qovia-keys', 'POST', {
-            app_key: String(fd.get('app_key') || '').trim(),
-            app_secret: String(fd.get('app_secret') || '').trim(),
-          });
-          toast('Qovia 密钥已保存');
+          await api('/api/workbench/qovia-keys', 'POST', { douyin, xingtu });
+          toast('Qovia 密钥已保存到本机钥匙串');
           openLiveSettingsModal();
         } catch (err) {
           toast(err.message, 'err');
@@ -732,9 +778,9 @@
       });
       document.getElementById('retryChallengeBtn')?.addEventListener('click', async () => {
         try {
-          await api('/api/studio/challenge', 'POST', { query: challenge });
+          await api('/api/studio/challenge', 'POST', { query: allRes.track_hot?.video_search?.query || '' });
           closeModal();
-          pollGrab('继续抓取');
+          pollGrab('验证后继续');
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -803,7 +849,7 @@
         publish_time: String(fd.get('publish_time') || '').trim(),
         text: String(fd.get('text') || '').trim(),
         color: String(fd.get('color') || C4[0]),
-        remind: fd.get('remind') ? 1 : 0,
+        remind: Boolean(fd.get('remind')),
       };
       if (isEdit) payload.id = n.id;
       try {
@@ -823,8 +869,8 @@
     openModal(`
       <h2>设置本周发布目标</h2>
       <form id="goalForm" class="form">
-        <label class="stack">每周计划发布条数（1 - 21）
-          <input type="number" class="inp" name="weekly_goal" min="1" max="21" value="${goal}" required>
+        <label class="stack">每周计划发布条数（1 - 30）
+          <input type="number" class="inp" name="goal" min="1" max="30" value="${goal}" required>
         </label>
         <div class="actions">
           <button type="button" class="btn secondary" id="cancelGoalBtn">取消</button>
@@ -835,9 +881,9 @@
     document.getElementById('cancelGoalBtn')?.addEventListener('click', closeModal);
     document.getElementById('goalForm')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const val = Number(new FormData(ev.currentTarget).get('weekly_goal'));
+      const val = Number(new FormData(ev.currentTarget).get('goal'));
       try {
-        S.home = await api('/api/studio/home', 'POST', { action: 'goal', weekly_goal: val });
+        S.home = await api('/api/studio/home', 'POST', { action: 'goal', goal: val });
         closeModal();
         await renderCurrentRoute();
         toast('每周发布目标已更新');
@@ -849,7 +895,12 @@
 
   function findTopic(id) {
     const all = S.all || {};
-    const lists = [all.library || [], all.topics || [], all.pool || []];
+    const lists = [
+      all.pool || [],
+      (all.recommendation_feed && all.recommendation_feed.items) || [],
+      all.topics || [],
+      all.hots || [],
+    ];
     for (const arr of lists) {
       const hit = arr.find((x) => String(x.id) === String(id));
       if (hit) return hit;
@@ -863,29 +914,47 @@
       toast('找不到该选题', 'err');
       return;
     }
+    const doc = (t.document && typeof t.document === 'object') ? t.document : {};
+    const titleVal = doc.title || t.title || '';
+    const openingVal = doc.opening || t.opening || '';
+    const angleVal = doc.angle || t.angle || '';
+    const outlineArr = Array.isArray(doc.outline) ? doc.outline : (Array.isArray(t.outline) ? t.outline : []);
+    const stageOptions = Object.entries(STAGE_MAP);
+    if (t.stage && !STAGE_MAP[t.stage]) {
+      stageOptions.push([t.stage, t.stage]);
+    }
+
     openModal(`
       <h2>编辑选题进度与脚本</h2>
       <form id="editTopicForm" class="form">
-        <div><b>${esc(t.title || '')}</b></div>
+        <label class="stack">选题标题 *
+          <input class="inp" name="title" value="${esc(titleVal)}" required>
+        </label>
         <div class="form-grid">
           <label class="stack">当前阶段
             <select class="sel" name="stage">
-              ${STAGES.map((st) => `<option value="${st}" ${(t.stage || '候选') === st ? 'selected' : ''}>${st}</option>`).join('')}
+              ${stageOptions.map(([val, lb]) => `<option value="${esc(val)}" ${(t.stage || 'draft') === val ? 'selected' : ''}>${esc(lb)}</option>`).join('')}
             </select>
           </label>
-          <label class="stack">成片链接（已发可填）
+          <label class="stack">成片链接（必须为抖音 HTTPS 链接）
             <input class="inp" name="published_url" value="${esc(t.published_url || '')}" placeholder="https://www.douyin.com/video/...">
           </label>
         </div>
-        <label class="stack">拍摄脚本 / 提纲正文
-          <textarea class="inp" name="document" rows="5" placeholder="补充你的开场口播、中段演示步骤、结尾互动话术...">${esc(t.document || t.angle || '')}</textarea>
+        <label class="stack">建议开场口播
+          <textarea class="inp" name="opening" rows="2" placeholder="前 3 秒钩子话术…">${esc(openingVal)}</textarea>
+        </label>
+        <label class="stack">核心拍摄角度与拆解说明
+          <textarea class="inp" name="angle" rows="3" placeholder="切入角度、表达重点…">${esc(angleVal)}</textarea>
+        </label>
+        <label class="stack">分段提纲（每行一段）
+          <textarea class="inp" name="outline" rows="3" placeholder="第 1 段：场景引入&#10;第 2 段：痛点演示&#10;第 3 段：总结与互动">${esc(outlineArr.join('\n'))}</textarea>
         </label>
         <label class="stack">发布复盘备注
-          <textarea class="inp" name="result_notes" rows="2" placeholder="记录播放反馈、评论区高频问题...">${esc(t.result_notes || '')}</textarea>
+          <textarea class="inp" name="result_notes" rows="2" placeholder="记录播放反馈、评论区高频问题…">${esc(t.result_notes || '')}</textarea>
         </label>
         <div class="actions">
           <button type="button" class="btn secondary" id="exportStoryboardBtn">导出分镜脚本</button>
-          <button type="button" class="btn warn" id="markDoneTopicBtn">标为已拍并移出</button>
+          <button type="button" class="btn warn" id="markDoneTopicBtn">标为做过并排除</button>
           <span class="sp"></span>
           <button type="button" class="btn secondary" id="cancelTopicEditBtn">取消</button>
           <button type="submit" class="btn">保存选题</button>
@@ -910,7 +979,7 @@
         await api(`/api/studio/topics/${encodeURIComponent(t.id)}/mark_done`, 'POST', {});
         closeModal();
         await loadAll();
-        toast('已标为已拍并加入已做清单');
+        toast('已加入做过清单');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -918,13 +987,23 @@
     document.getElementById('editTopicForm')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const fd = new FormData(ev.currentTarget);
+      const outlineLines = String(fd.get('outline') || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const nextDoc = Object.assign({}, doc, {
+        title: String(fd.get('title') || '').trim(),
+        opening: String(fd.get('opening') || '').trim(),
+        angle: String(fd.get('angle') || '').trim(),
+        outline: outlineLines,
+      });
       try {
         await api('/api/studio/topics/edit', 'POST', {
           id: t.id,
-          stage: String(fd.get('stage') || '候选'),
+          stage: String(fd.get('stage') || 'draft'),
           published_url: String(fd.get('published_url') || '').trim(),
           result_notes: String(fd.get('result_notes') || '').trim(),
-          document: String(fd.get('document') || '').trim(),
+          document: nextDoc,
         });
         closeModal();
         await loadAll();
@@ -961,7 +1040,7 @@
         });
         closeModal();
         await loadAll();
-        toast('已加入选题库');
+        toast('已加入选题库（准备拍）');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -1016,17 +1095,11 @@
     }
   }
 
-  function shortDate(val) {
-    const s = String(val || '').trim();
-    if (!s) return '—';
-    return s.slice(0, 10);
-  }
-
   async function favTopic(id, fav) {
     try {
       await api('/api/studio/topics/fav', 'POST', { id, fav: Boolean(fav) });
       await loadAll();
-      toast(fav ? '已加入选题库' : '已取消收藏');
+      toast(fav ? '已加入选题库' : '已移出选题库');
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -1055,7 +1128,8 @@
   window.App = {
     S,
     C4,
-    STAGES,
+    STAGE_MAP,
+    stageLabel,
     esc,
     fmtNum,
     fmtPct,

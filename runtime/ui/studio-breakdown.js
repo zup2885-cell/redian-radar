@@ -18,14 +18,15 @@
     return (window.App.S.all && window.App.S.all.video_breakdown) || {};
   }
 
-  function statusBadge(status) {
+  function statusBadge(v) {
+    const key = v.status_key || 'needs_material';
     const map = {
-      ready: { cls: 'ready', text: '已拆解' },
-      stale: { cls: 'stale', text: '人设已变 · 建议重算' },
-      needs_analyze: { cls: 'needs_analyze', text: '待AI拆解' },
-      needs_material: { cls: 'needs_material', text: '缺逐字稿' },
+      ready: { cls: 'ready', text: v.status_label || '已拆解' },
+      stale: { cls: 'stale', text: v.status_label || '建议重算' },
+      needs_analyze: { cls: 'needs_analyze', text: v.status_label || '待AI拆解' },
+      needs_material: { cls: 'needs_material', text: v.status_label || '缺逐字稿' },
     };
-    return map[status] || { cls: 'needs_material', text: status || '待处理' };
+    return map[key] || { cls: 'needs_material', text: v.status_label || key };
   }
 
   function matchFilter(v) {
@@ -34,9 +35,10 @@
       const hay = `${v.title || ''} ${v.author || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
-    if (state.filter === 'ready') return v.status === 'ready' || v.status === 'stale';
-    if (state.filter === 'pending') return v.status === 'needs_analyze' || v.status === 'needs_material';
-    if (state.filter === 'standalone') return v.source_type === 'standalone';
+    const key = v.status_key || '';
+    if (state.filter === 'ready') return key === 'ready' || key === 'stale';
+    if (state.filter === 'pending') return key === 'needs_analyze' || key === 'needs_material';
+    if (state.filter === 'standalone') return v.source_kind && v.source_kind !== 'creator';
     return true;
   }
 
@@ -59,22 +61,22 @@
   }
 
   function renderTranscript(v) {
-    const { esc } = window.App;
-    const segments = Array.isArray(v.transcript?.segments) ? v.transcript.segments : [];
-    const plain = String(v.transcript?.text || '');
+    const segments = Array.isArray(v.transcript_segments) ? v.transcript_segments : [];
+    const plain = String(v.transcript_text || '');
     const needle = state.tsQuery || state.highlightText || '';
 
     if (!segments.length && !plain) {
       return `<div class="vb-empty">
-        暂无逐字稿内容。你可以点击上方「上传本地视频转写」用本机 Whisper 提取，或手动粘贴口播字幕。
+        暂无逐字稿内容。你可以点击上方「补充字幕 / 数据」上传本地视频用 Whisper 提取，或直接粘贴口播字幕。
       </div>`;
     }
     const rows = segments.length
       ? segments.map((seg, i) => {
           const txt = String(seg.text || '');
           const hit = needle && txt.toLowerCase().includes(needle.toLowerCase());
+          const tLabel = seg.time || (seg.start != null ? formatTsTime(seg.start) : `#${i + 1}`);
           return `<div class="vb-ts-line ${hit ? 'hit' : ''}" data-ts-idx="${i}">
-            <span class="vb-ts-time">${formatTsTime(seg.start)}</span>
+            <span class="vb-ts-time">${window.App.esc(tLabel)}</span>
             <span>${highlightEsc(txt, needle)}</span>
           </div>`;
         })
@@ -91,16 +93,6 @@
     return `<div class="vb-ts-box" id="vbTsBox">${rows.join('')}</div>`;
   }
 
-  async function ensureVideoTools() {
-    if (window.App.S.videoTools) return window.App.S.videoTools;
-    try {
-      window.App.S.videoTools = await window.App.api('/api/studio/video-tools');
-      return window.App.S.videoTools;
-    } catch (_) {
-      return null;
-    }
-  }
-
   async function openToolsModal() {
     const vt = (await window.App.api('/api/studio/video-tools')) || {};
     window.App.S.videoTools = vt;
@@ -108,37 +100,46 @@
     const jobs = Array.isArray(vt.jobs) ? vt.jobs : [];
     const { esc } = window.App;
 
-    const toolRow = (key, label, info) => {
-      const ok = info && (info.available || info.ok);
-      return `<div class="done-item">
-        <div>
-          <b>${esc(label)}</b>
-          <div class="muted">${esc((info && (info.path || info.detail || info.error)) || (ok ? '就绪' : '未检测到'))}</div>
-        </div>
-        <span class="badge ${ok ? 'ok' : 'warn'}">${ok ? '可用' : '不可用'}</span>
-      </div>`;
-    };
+    const sx = tools.sharextract || {};
+    const wh = tools.whisper || {};
+    const mc = tools.mediacrawler || {};
 
     window.App.openModal(`
       <h2>本地转写与评论抓取工具状态</h2>
       <div class="form" style="margin-bottom:12px">
-        ${toolRow('whisper', 'Whisper 本地语音转写', tools.whisper)}
-        ${toolRow('sharextract', 'ShareXtract 视频解析下载', tools.sharextract)}
-        ${toolRow('mediacrawler', 'MediaCrawler 评论采集', tools.mediacrawler)}
+        <div class="done-item">
+          <div><b>Whisper 本地语音转写</b><div class="muted">${esc(wh.purpose || '音视频离线转文字')}${wh.version ? ` · v${esc(wh.version)}` : ''}</div></div>
+          <span class="badge ${wh.installed ? 'ok' : 'warn'}">${wh.installed ? '就绪' : '未安装'}</span>
+        </div>
+        <div class="done-item">
+          <div><b>ShareXtract 公开链接提取</b><div class="muted">${esc(sx.purpose || '公开链接与元数据')}${sx.version ? ` · v${esc(sx.version)}` : ''}</div></div>
+          <span class="badge ${sx.installed ? 'ok' : 'warn'}">${sx.installed ? '就绪' : '未安装'}</span>
+        </div>
+        <div class="done-item">
+          <div><b>MediaCrawler 评论采集</b><div class="muted">${esc(mc.purpose || '等待确认用途')}</div></div>
+          <span class="badge ${mc.installed && mc.execution_enabled ? 'ok' : 'warn'}">${mc.installed ? (mc.execution_enabled ? '已授权' : '待授权') : '未安装'}</span>
+        </div>
       </div>
+
       <div class="card form" style="margin-bottom:12px">
         <label class="vb-check">
           <input type="checkbox" id="vtAutoCheck" ${vt.auto_enabled ? 'checked' : ''}>
           新视频入库时自动排队补充逐字稿与样本评论
         </label>
         <div class="actions" style="margin-top:0">
-          <button type="button" class="btn secondary sm" id="vtRetryBtn">重试待处理任务</button>
-          <button type="button" class="btn secondary sm" id="vtImportCrawlerBtn">导入本地 Crawler 数据</button>
+          <button type="button" class="btn secondary sm" id="vtRetryBtn" ${!state.selectedId ? 'disabled' : ''}>重试当前选中作品补料</button>
         </div>
       </div>
+
+      ${state.selectedId ? `<form id="vtCrawlerForm" class="card vb-form" style="margin-bottom:12px">
+        <div style="font-weight:700">为当前作品导入 MediaCrawler JSON 导出</div>
+        <textarea class="vb-textarea" name="records" rows="3" placeholder="粘贴包含同一 aweme_id 的作品与评论 JSON 数组 […]"></textarea>
+        <div class="actions" style="margin-top:0"><button type="submit" class="btn sm secondary">校验并导入</button></div>
+      </form>` : ''}
+
       ${jobs.length ? `<div class="vb-field"><label>最近队列任务 (${jobs.length})</label>
         <div class="modal-scroll">${jobs.slice(0, 12).map((j) => `<div class="done-item">
-          <div><div>${esc(j.title || j.video_id || j.kind)}</div><div class="muted">${esc(j.stage || j.status || '')} ${j.error ? `· ${esc(j.error)}` : ''}</div></div>
+          <div><div>${esc(j.title || j.video_id)}</div><div class="muted">${esc(j.phase || j.status || '')}${j.error ? ` · ${esc(j.error)}` : ''}</div></div>
           <span class="badge">${esc(j.status || '')}</span>
         </div>`).join('')}</div>
       </div>` : ''}
@@ -155,20 +156,34 @@
       }
     });
     document.getElementById('vtRetryBtn')?.addEventListener('click', async () => {
+      if (!state.selectedId) return;
       try {
-        const res = await window.App.api('/api/studio/video-tools/retry', 'POST', {});
-        window.App.toast(res.message || '已触发任务重试');
+        const res = await window.App.api('/api/studio/video-tools/retry', 'POST', { video_id: state.selectedId });
+        if (res.running) {
+          window.App.closeModal();
+          window.App.pollGrab('自动补料与拆解');
+        } else {
+          window.App.toast('已加入重试队列');
+        }
       } catch (err) {
         window.App.toast(err.message, 'err');
       }
     });
-    document.getElementById('vtImportCrawlerBtn')?.addEventListener('click', async () => {
+    document.getElementById('vtCrawlerForm')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const raw = String(new FormData(ev.currentTarget).get('records') || '').trim();
+      if (!raw) return;
       try {
-        const res = await window.App.api('/api/studio/video-tools/import-crawler', 'POST', {});
+        const parsed = JSON.parse(raw);
+        const res = await window.App.api('/api/studio/video-tools/import-crawler', 'POST', {
+          video_id: state.selectedId,
+          records: parsed,
+        });
+        window.App.closeModal();
         await window.App.loadAll();
-        window.App.toast(res.message || '已检查并导入爬虫缓存');
+        window.App.toast(`已导入 ${res.comments_imported || 0} 条真实评论样本`);
       } catch (err) {
-        window.App.toast(err.message, 'err');
+        window.App.toast(err.message || 'JSON 格式错误', 'err');
       }
     });
   }
@@ -181,7 +196,7 @@
       ${!attachVideo ? `<form id="vbImportLinkForm" class="card vb-form" style="margin-bottom:12px">
         <div style="font-weight:700">方式 1：粘贴抖音分享链接或口令</div>
         <div class="vb-field"><label>链接或分享文案 *</label>
-          <input class="vb-input" name="url" required placeholder="https://v.douyin.com/... 或完整分享文案">
+          <input class="vb-input" name="text" required placeholder="https://www.douyin.com/video/... 或 https://v.douyin.com/...">
         </div>
         <div class="vb-form-row">
           <div class="vb-field"><label>自定义标题（可选）</label><input class="vb-input" name="title" placeholder="自动识别或手动补充"></div>
@@ -210,7 +225,7 @@
         <div class="vb-modal-scroll" style="max-height:180px">
           ${hotVideos.slice(0, 10).map((hv) => `<div class="done-item">
             <div style="min-width:0"><div>${esc(hv.title || '')}</div><div class="muted">${esc(hv.author || '')} · 赞 ${window.App.fmtNum(hv.likes)}</div></div>
-            <button type="button" class="btn sm secondary" data-pick-hot="${esc(hv.video_id || hv.id)}">导入</button>
+            <button type="button" class="btn sm secondary" data-pick-hot="${esc(hv.aweme_id || hv.id)}">导入</button>
           </div>`).join('')}
         </div>
       </div>` : ''}
@@ -225,14 +240,18 @@
       const fd = new FormData(ev.currentTarget);
       try {
         const res = await window.App.api('/api/studio/breakdown/import-link', 'POST', {
-          url: String(fd.get('url') || '').trim(),
+          text: String(fd.get('text') || '').trim(),
           title: String(fd.get('title') || '').trim(),
           author: String(fd.get('author') || '').trim(),
         });
         window.App.closeModal();
-        if (res.video_id) state.selectedId = res.video_id;
-        await window.App.loadAll();
-        window.App.toast(res.message || '链接已导入拆解队列');
+        if (res.first_id || res.video_id) state.selectedId = res.first_id || res.video_id;
+        if (res.auto_processing) {
+          window.App.pollGrab('导入链接并自动拆解');
+        } else {
+          await window.App.loadAll();
+          window.App.toast(res.message || '链接已导入拆解工作台');
+        }
       } catch (err) {
         window.App.toast(err.message, 'err');
       }
@@ -245,7 +264,7 @@
       if (!file) return;
       const fd = new FormData(ev.currentTarget);
       const statusBox = document.getElementById('vbUploadStatus');
-      statusBox.innerHTML = '<div class="banner">正在上传并调用本地 Whisper 转写，视频较长时可能需要数十秒，请耐心等待…</div>';
+      statusBox.innerHTML = '<div class="banner">正在上传文件并触发本机 Whisper 转写…</div>';
       const params = new URLSearchParams({
         filename: file.name,
         language: String(fd.get('language') || 'zh'),
@@ -264,8 +283,12 @@
         if (!res.ok || data.ok === false) throw new Error(data.error || '上传转写失败');
         window.App.closeModal();
         if (data.video_id) state.selectedId = data.video_id;
-        await window.App.loadAll();
-        window.App.toast(data.message || '本地媒体转写完成');
+        if (data.running) {
+          window.App.pollGrab(data.name || '本地音视频转写');
+        } else {
+          await window.App.loadAll();
+          window.App.toast(data.message || '本地媒体转写完成');
+        }
       } catch (err) {
         statusBox.innerHTML = `<div class="banner err">${esc(err.message)}</div>`;
       }
@@ -291,18 +314,14 @@
   function openTranscriptEditModal(v) {
     const { esc } = window.App;
     window.App.openModal(`
-      <h2>手动补充字幕与视频数据：${esc(window.App.shortText(v.title, 26))}</h2>
+      <h2>补充字幕与视频标题/作者：${esc(window.App.shortText(v.title, 26))}</h2>
       <form id="vbEditMatForm" class="vb-form">
         <div class="vb-form-row">
           <div class="vb-field"><label>标题</label><input class="vb-input" name="title" value="${esc(v.title || '')}"></div>
           <div class="vb-field"><label>作者</label><input class="vb-input" name="author" value="${esc(v.author || '')}"></div>
         </div>
-        <div class="vb-form-row">
-          <div class="vb-field"><label>点赞数</label><input type="number" class="vb-input" name="likes" value="${v.likes ?? ''}"></div>
-          <div class="vb-field"><label>评论数</label><input type="number" class="vb-input" name="comments" value="${v.comments ?? ''}"></div>
-        </div>
         <div class="vb-field"><label>口播逐字稿正文</label>
-          <textarea class="vb-textarea" name="transcript_text" rows="6" placeholder="粘贴口播原文或逐字稿…">${esc(v.transcript?.text || '')}</textarea>
+          <textarea class="vb-textarea" name="transcript" rows="7" placeholder="粘贴口播原文或逐字稿…">${esc(v.transcript_text || '')}</textarea>
         </div>
         <div class="actions">
           <button type="button" class="btn secondary" id="openUploadAttachBtn">改用本地视频转写</button>
@@ -318,19 +337,21 @@
     document.getElementById('vbEditMatForm')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const fd = new FormData(ev.currentTarget);
+      const nextTitle = String(fd.get('title') || '').trim();
+      const nextAuthor = String(fd.get('author') || '').trim();
+      const tsText = String(fd.get('transcript') || '').trim();
       try {
         await window.App.api('/api/studio/breakdown/meta', 'POST', {
           video_id: v.id,
-          title: String(fd.get('title') || '').trim(),
-          author: String(fd.get('author') || '').trim(),
-          likes: fd.get('likes') !== '' ? Number(fd.get('likes')) : undefined,
-          comments: fd.get('comments') !== '' ? Number(fd.get('comments')) : undefined,
+          title: nextTitle,
+          author: nextAuthor,
         });
-        const tsText = String(fd.get('transcript_text') || '').trim();
-        if (tsText !== String(v.transcript?.text || '').trim()) {
+        if (tsText && tsText !== String(v.transcript_text || '').trim()) {
           await window.App.api('/api/studio/breakdown/transcript', 'POST', {
             video_id: v.id,
-            text: tsText,
+            transcript: tsText,
+            title: nextTitle,
+            author: nextAuthor,
           });
         }
         window.App.closeModal();
@@ -344,14 +365,15 @@
 
   function openAllCommentsModal(v) {
     const { esc, fmtNum } = window.App;
-    const all = (v.comment_insights?.all_samples) || (v.comment_insights?.top_comments) || (v.comments_sample) || [];
+    const ci = v.comment_insights || {};
+    const all = Array.isArray(ci.all_samples) && ci.all_samples.length ? ci.all_samples : (ci.top_comments || []);
     window.App.openModal(`
       <h2>样本评论全览 (${all.length} 条)</h2>
       <div class="vb-modal-scroll">
         ${all.length ? all.map((c) => `<div class="vb-comment">
           <div class="vb-comment-text">${esc(c.text || '')}</div>
-          <div class="vb-comment-foot"><span>${esc(c.user || '观众')}</span><span>赞 ${fmtNum(c.likes)}</span></div>
-        </div>`).join('') : '<div class="vb-empty">暂无样本评论，可点击「挖评论痛点」通过 MediaCrawler 补抓。</div>'}
+          <div class="vb-comment-foot"><span>评论样本</span><span>赞 ${fmtNum(c.likes)}</span></div>
+        </div>`).join('') : '<div class="vb-empty">暂无样本评论，可点击「挖评论痛点」补抓。</div>'}
       </div>
       <div class="actions"><button type="button" class="btn" id="closeAllCmtsBtn">关闭</button></div>
     `, true);
@@ -363,24 +385,31 @@
     if (!v) {
       return `<div class="vb-card"><div class="vb-empty">请从左侧选择一条视频，或点击右上角「+ 导入视频」开始拆解。</div></div>`;
     }
-    const sb = statusBadge(v.status);
+    const sb = statusBadge(v);
     const report = v.report || {};
     const segments = Array.isArray(report.structure) ? report.structure : [];
     const takeaways = Array.isArray(report.takeaways) ? report.takeaways : [];
-    const hookText = report.hook?.text || report.hook_text || v.hook || '';
-    const hookNote = report.hook?.note || report.hook_reason || '';
+    const hookText = v.hook || (segments[0] && segments[0].quote) || '';
+    const hookNote = v.hook_reason || report.summary || '';
     const isConfirmingDel = state.confirmRemoveId === String(v.id);
+    const views = v.play ?? v.views;
+    const likes = v.like ?? v.likes;
+    const comments = v.cmt ?? v.comments;
+    const favorites = v.fav ?? v.favorites;
+    const duration = v.dur ?? v.duration;
+    const finishText = v.finish_rate != null ? fmtPct(v.finish_rate <= 1 ? v.finish_rate * 100 : v.finish_rate) : '—';
 
     return `
-      ${v.status === 'stale' ? `<div class="vb-banner warn">
-        <span>当前 IP 人设或关键词已修改，这份拆解结果与最新定位不一致。</span>
-        <button type="button" class="vb-btn sm" id="vbReanalyzeBannerBtn">按新人设重算</button>
+      ${v.report_stale ? `<div class="vb-banner warn">
+        <span>${esc(v.report_stale_reason || '当前 IP 人设或材料已更新，这份拆解结果建议按最新设定重算。')}</span>
+        <button type="button" class="vb-btn sm" id="vbReanalyzeBannerBtn">立即重算拆解</button>
       </div>` : ''}
+      ${v.last_error ? `<div class="vb-banner err"><span>最近一次处理提示：${esc(v.last_error)}</span></div>` : ''}
       <div class="vb-card">
         <div class="vb-card-head">
           <div class="vb-meta-row">
             <span class="vb-badge ${sb.cls}">${esc(sb.text)}</span>
-            <span class="vb-badge ${v.source_type === 'standalone' ? 'standalone' : 'creator'}">${v.source_type === 'standalone' ? '手动导入' : '对标采集'}</span>
+            <span class="vb-badge ${v.source_kind === 'creator' ? 'creator' : 'standalone'}">${esc(v.source_label || '作品')}</span>
             ${v.author ? `<span>博主：<b>${esc(v.author)}</b></span>` : ''}
             ${v.category ? `<span class="vb-badge">${esc(v.category)}</span>` : ''}
           </div>
@@ -388,19 +417,22 @@
         </div>
         <h2 class="vb-video-title">${esc(v.title || '未命名视频')}</h2>
         <div class="vb-metrics">
-          <div class="vb-metric"><b class="num">${fmtNum(v.likes)}</b><small>点赞</small></div>
-          <div class="vb-metric"><b class="num">${fmtNum(v.comments)}</b><small>评论</small></div>
-          <div class="vb-metric"><b class="num">${fmtNum(v.collects ?? v.fav)}</b><small>收藏</small></div>
-          <div class="vb-metric"><b class="num">${v.views ? fmtNum(v.views) : fmtDur(v.duration_s)}</b><small>${v.views ? `播放 / 完播 ${fmtPct(v.finish_rate)}` : '视频时长'}</small></div>
+          <div class="vb-metric"><b class="num">${fmtNum(likes)}</b><small>点赞</small></div>
+          <div class="vb-metric"><b class="num">${fmtNum(comments)}</b><small>评论</small></div>
+          <div class="vb-metric"><b class="num">${fmtNum(favorites)}</b><small>收藏</small></div>
+          <div class="vb-metric"><b class="num">${views != null ? fmtNum(views) : fmtDur(duration)}</b><small>${views != null ? `播放 / 完播 ${finishText}` : '视频时长'}</small></div>
         </div>
+        ${v.source_note ? `<div class="vb-muted">${esc(v.source_note)}</div>` : ''}
         <div class="vb-actions">
-          <button type="button" class="vb-btn sm" id="vbAnalyzeBtn" ${state.busyId === String(v.id) ? 'disabled' : ''}>${state.busyId === String(v.id) ? '拆解中…' : (report.summary ? '按当前 IP 重算拆解' : 'AI 生成深度拆解')}</button>
-          <button type="button" class="vb-btn sm secondary" id="vbEditMatBtn">补充字幕 / 数据</button>
+          <button type="button" class="vb-btn sm" id="vbAnalyzeBtn" ${state.busyId === String(v.id) ? 'disabled' : ''}>${state.busyId === String(v.id) ? '拆解中…' : (v.has_report ? '按当前 IP 重算拆解' : 'AI 生成深度拆解')}</button>
+          <button type="button" class="vb-btn sm secondary" id="vbEditMatBtn">补充字幕 / 标题</button>
           <button type="button" class="vb-btn sm secondary" id="vbFetchPubBtn">补抓公开数据</button>
           <button type="button" class="vb-btn sm secondary" id="vbCrawlCmtBtn">挖评论痛点</button>
-          ${isConfirmingDel
-            ? `<button type="button" class="vb-btn sm danger" id="vbConfirmRemoveBtn">确认移除？</button><button type="button" class="vb-btn sm secondary" id="vbCancelRemoveBtn">取消</button>`
-            : `<button type="button" class="vb-btn sm danger" id="vbAskRemoveBtn">移除</button>`}
+          ${v.removable
+            ? (isConfirmingDel
+                ? `<button type="button" class="vb-btn sm danger" id="vbConfirmRemoveBtn">确认移除？</button><button type="button" class="vb-btn sm secondary" id="vbCancelRemoveBtn">取消</button>`
+                : `<button type="button" class="vb-btn sm danger" id="vbAskRemoveBtn">移除</button>`)
+            : ''}
         </div>
       </div>
 
@@ -409,17 +441,15 @@
         ${hookText ? `<div class="vb-hook-box">
           <button type="button" class="vb-hook-quote" data-jump-quote="${esc(hookText)}" title="点击在下方逐字稿中高亮定位">“${esc(hookText)}”</button>
           ${hookNote ? `<div class="vb-muted">${esc(hookNote)}</div>` : ''}
-        </div>` : '<div class="vb-limit">尚未提炼开头钩子，请先点击「AI 生成深度拆解」。</div>'}
-        ${report.summary ? `<p class="vb-summary-text">${esc(report.summary)}</p>` : ''}
+        </div>` : '<div class="vb-limit">尚未提炼开头钩子，请先补充逐字稿后点击「AI 生成深度拆解」。</div>'}
         ${segments.length ? `
           <div class="vb-bar">${segments.map((_, idx) => `<span style="background:${SEG_COLORS[idx % SEG_COLORS.length]}"></span>`).join('')}</div>
           <div class="vb-seg-list">
             ${segments.map((seg, idx) => `<div class="vb-seg">
               <div class="vb-seg-top">
-                <span class="vb-seg-label"><i class="vb-seg-dot" style="background:${SEG_COLORS[idx % SEG_COLORS.length]}"></i>${esc(seg.label || seg.phase || `第${idx + 1}段`)}</span>
-                <span class="vb-muted">${esc(seg.time_range || seg.duration || '')}</span>
+                <span class="vb-seg-label"><i class="vb-seg-dot" style="background:${SEG_COLORS[idx % SEG_COLORS.length]}"></i>${esc(seg.part || `第${idx + 1}段`)}</span>
               </div>
-              <button type="button" class="vb-quote-btn" data-jump-quote="${esc(seg.quote || seg.summary || '')}">${esc(seg.summary || seg.what || '')}${seg.quote ? `（原句：“${esc(seg.quote)}”）` : ''}</button>
+              <button type="button" class="vb-quote-btn" data-jump-quote="${esc(seg.quote || '')}">“${esc(seg.quote || '')}”</button>
             </div>`).join('')}
           </div>
         ` : ''}
@@ -429,19 +459,20 @@
         <div class="vb-card-head"><h3 class="vb-card-title">可复用拍法与脚本要点</h3></div>
         ${takeaways.length ? `<div class="vb-takeaway-list">
           ${takeaways.map((tk) => `<div class="vb-takeaway">
-            <div class="vb-takeaway-head"><span class="vb-takeaway-point">${esc(tk.point || tk.title || '要点')}</span></div>
-            <p class="vb-takeaway-how">${esc(tk.how || tk.detail || '')}</p>
+            <div class="vb-takeaway-head"><span class="vb-takeaway-point">${esc(tk.point || '要点')}</span></div>
+            <p class="vb-takeaway-how">${esc(tk.how || '')}</p>
             ${tk.quote ? `<button type="button" class="vb-takeaway-quote" data-jump-quote="${esc(tk.quote)}">原声出处：${esc(tk.quote)}</button>` : ''}
           </div>`).join('')}
-        </div>` : '<div class="vb-limit">AI 拆解完成后，这里会提炼可直接抄作业的结构模板与节奏规律（全部对应左侧逐字稿原句）。</div>'}
+        </div>` : '<div class="vb-limit">AI 拆解完成后，这里会提炼可直接复用的人设化结构模板与节奏规律（全部对应下方逐字稿原句）。</div>'}
+        ${report.limitations ? `<div class="vb-limit">样本限制提示：${esc(report.limitations)}</div>` : ''}
       </div>
 
       <div class="vb-card">
         <div class="vb-card-head">
-          <h3 class="vb-card-title">完整口播逐字稿</h3>
+          <h3 class="vb-card-title">完整口播逐字稿 <span class="badge">${esc(v.transcript_source_label || '')}</span></h3>
           <div class="vb-ts-tools">
             <input class="vb-input" id="vbTsSearchInp" value="${esc(state.tsQuery)}" placeholder="检索原声关键词…">
-            ${state.highlightText ? `<button type="button" class="vb-btn sm secondary" id="vbClearHiBtn">清除定位高亮</button>` : ''}
+            ${state.highlightText ? `<button type="button" class="vb-btn sm secondary" id="vbClearHiBtn">清除高亮</button>` : ''}
             <button type="button" class="vb-btn sm secondary" id="vbCopyTsBtn">复制全文</button>
           </div>
         </div>
@@ -457,15 +488,15 @@
     }
     const ci = v.comment_insights || {};
     const topComments = Array.isArray(ci.top_comments) ? ci.top_comments : [];
-    const repeated = Array.isArray(ci.repeated_questions) ? ci.repeated_questions : (Array.isArray(ci.questions) ? ci.questions : []);
+    const repeated = Array.isArray(ci.repeated_questions) ? ci.repeated_questions : [];
     const facets = Array.isArray(ci.facet_counts) ? ci.facet_counts : [];
-    const ideas = Array.isArray(v.report?.ideas) ? v.report.ideas : (Array.isArray(v.ideas) ? v.ideas : []);
+    const ideas = Array.isArray(v.ideas) ? v.ideas : [];
     const activeComments = state.commentTab === 'repeated' ? repeated : topComments;
 
     return `
       <div class="vb-card">
         <div class="vb-card-head">
-          <h3 class="vb-card-title">评论区观众画像 (${fmtNum(ci.total_samples ?? v.comment_sample_count ?? topComments.length)} 条)</h3>
+          <h3 class="vb-card-title">评论区观众画像 (${fmtNum(ci.sample_count ?? v.sample_count ?? 0)} 条)</h3>
           <button type="button" class="text-btn" id="vbAllCmtsBtn">全部样本</button>
         </div>
         ${window.App.renderIntentBar(ci.intent_breakdown)}
@@ -477,8 +508,9 @@
         <div class="vb-comment-list">
           ${activeComments.length ? activeComments.slice(0, 6).map((c) => `<div class="vb-comment">
             <div class="vb-comment-text">${esc(c.question || c.text || '')}</div>
-            <div class="vb-comment-foot"><span>${esc(c.user || (c.count ? `${c.count} 人同类提问` : '评论样本'))}</span>${c.likes != null ? `<span>赞 ${fmtNum(c.likes)}</span>` : ''}</div>
-          </div>`).join('') : '<div class="vb-muted">暂无对应维度样本，可点击「挖评论痛点」抓取更多真实观众留言。</div>'}
+            ${Array.isArray(c.quotes) && c.quotes.length ? `<div class="muted" style="font-size:11.5px">原评：“${esc(c.quotes[0].text)}”</div>` : ''}
+            <div class="vb-comment-foot"><span>${c.count ? `${c.count} 人同类提问` : '观众样本'}</span>${c.likes != null ? `<span>赞 ${fmtNum(c.likes)}</span>` : ''}</div>
+          </div>`).join('') : '<div class="vb-muted">暂无对应维度样本，可点击「挖评论痛点」抓取或导入评论。</div>'}
         </div>
       </div>
 
@@ -488,14 +520,18 @@
           <span class="vb-badge">${ideas.length} 条</span>
         </div>
         <div class="vb-idea-list">
-          ${ideas.length ? ideas.map((idea, idx) => `<div class="vb-idea ${idea.saved ? 'saved' : ''}">
+          ${ideas.length ? ideas.map((idea, idx) => `<div class="vb-idea ${idea.fav ? 'saved' : ''}">
+            <div class="row" style="justify-content:space-between">
+              <span class="badge">${esc(idea.source_label || '延伸选题')}</span>
+              ${idea.fav ? '<span class="badge ok">已存库</span>' : ''}
+            </div>
             <div class="vb-idea-title">${esc(idea.title || `延伸选题 ${idx + 1}`)}</div>
-            ${idea.hook ? `<div class="vb-idea-field"><b>开场切入：</b>${esc(idea.hook)}</div>` : ''}
+            ${idea.opening ? `<div class="vb-idea-field"><b>开场切入：</b>${esc(idea.opening)}</div>` : ''}
             ${idea.angle ? `<div class="vb-idea-field"><b>拍法角度：</b>${esc(idea.angle)}</div>` : ''}
             ${Array.isArray(idea.outline) && idea.outline.length ? `<ol class="vb-idea-outline">${idea.outline.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>` : ''}
-            ${idea.warning ? `<div class="vb-idea-warn">${esc(idea.warning)}</div>` : ''}
+            ${Array.isArray(idea.unverified_claims) && idea.unverified_claims.length ? `<div class="vb-idea-warn">未在原文核实数字：${esc(idea.unverified_claims.join('、'))}</div>` : ''}
             <div class="vb-idea-actions">
-              <button type="button" class="vb-btn sm" data-save-idea="${idx}">+ 加入选题库</button>
+              <button type="button" class="vb-btn sm ${idea.fav ? 'saved' : ''}" data-save-idea="${idx}">${idea.fav ? '移出选题库' : '+ 加入选题库'}</button>
             </div>
           </div>`).join('') : '<div class="vb-limit">运行「AI 生成深度拆解」后，将结合当前 15 项 IP 人设与真实评论痛点生成可直接开拍的延伸选题。</div>'}
         </div>
@@ -507,7 +543,7 @@
     if (!host) return;
     const { esc } = window.App;
     const vb = getVbData();
-    const allVideos = Array.isArray(vb.videos) ? vb.videos : [];
+    const allVideos = Array.isArray(vb.items) ? vb.items : (Array.isArray(vb.videos) ? vb.videos : []);
     const persona = (window.App.S.all && window.App.S.all.persona) || {};
 
     if (requestedVid && allVideos.some((x) => String(x.id) === String(requestedVid))) {
@@ -518,7 +554,6 @@
       state.selectedId = filtered[0] ? String(filtered[0].id) : (allVideos[0] ? String(allVideos[0].id) : '');
     }
     const selected = allVideos.find((x) => String(x.id) === String(state.selectedId)) || null;
-    ensureVideoTools();
 
     host.innerHTML = `
       <div class="vb-shell">
@@ -546,15 +581,15 @@
             </div>
             <div class="vb-list">
               ${filtered.length ? filtered.map((item) => {
-                const sb = statusBadge(item.status);
+                const sb = statusBadge(item);
                 const on = selected && String(selected.id) === String(item.id);
                 return `<button type="button" class="vb-item ${on ? 'on' : ''}" data-vb-id="${esc(item.id)}">
                   <div class="vb-item-tags">
                     <span class="vb-badge ${sb.cls}">${esc(sb.text)}</span>
-                    ${item.source_type === 'standalone' ? '<span class="vb-badge standalone">导入</span>' : ''}
+                    ${item.source_kind !== 'creator' ? '<span class="vb-badge standalone">导入</span>' : ''}
                   </div>
                   <div class="vb-item-title">${esc(item.title || '未命名视频')}</div>
-                  <div class="vb-item-meta">${esc(item.author || '未知')} · 赞 ${window.App.fmtNum(item.likes)}</div>
+                  <div class="vb-item-meta">${esc(item.author || '未知')} · 赞 ${window.App.fmtNum(item.like ?? item.likes)}</div>
                 </button>`;
               }).join('') : '<div class="vb-empty">没有匹配的视频，可清空筛选或点击右上角导入。</div>'}
             </div>
@@ -619,8 +654,12 @@
     host.querySelector('#vbFetchPubBtn')?.addEventListener('click', async () => {
       try {
         const res = await window.App.api('/api/studio/breakdown/fetch-public', 'POST', { video_id: selected.id });
-        await window.App.loadAll();
-        window.App.toast(res.message || '已补抓公开数据');
+        if (res.running) {
+          window.App.pollGrab('补抓公开数据');
+        } else {
+          await window.App.loadAll();
+          window.App.toast(res.message || '已排队补齐公开数据');
+        }
       } catch (err) {
         window.App.toast(err.message, 'err');
       }
@@ -677,7 +716,7 @@
       render(host);
     });
     host.querySelector('#vbCopyTsBtn')?.addEventListener('click', async () => {
-      const txt = String(selected.transcript?.text || '');
+      const txt = String(selected.transcript_text || '');
       if (!txt) return;
       try {
         await navigator.clipboard.writeText(txt);
@@ -695,27 +734,13 @@
     });
     host.querySelector('#vbAllCmtsBtn')?.addEventListener('click', () => openAllCommentsModal(selected));
 
-    const ideas = Array.isArray(selected.report?.ideas) ? selected.report.ideas : (Array.isArray(selected.ideas) ? selected.ideas : []);
+    const ideas = Array.isArray(selected.ideas) ? selected.ideas : [];
     host.querySelectorAll('[data-save-idea]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const idx = Number(btn.dataset.saveIdea);
         const idea = ideas[idx];
-        if (!idea) return;
-        try {
-          await window.App.api('/api/studio/topics/store', 'POST', {
-            video_id: selected.id,
-            items: [{
-              title: idea.title || '',
-              hook: idea.hook || '',
-              angle: idea.angle || '',
-              outline: idea.outline || [],
-            }],
-          });
-          await window.App.loadAll();
-          window.App.toast('延伸选题已存入选题库');
-        } catch (err) {
-          window.App.toast(err.message, 'err');
-        }
+        if (!idea || !idea.id) return;
+        await window.App.favTopic(idea.id, !idea.fav);
       });
     });
   }

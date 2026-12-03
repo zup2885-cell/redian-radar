@@ -19,7 +19,7 @@ QUESTION_PATTERN = r'[？?]|怎么|如何|为什么|吗(?:\s|$)|是否|值不值
 COMPARE_PATTERN = r'对比|区别|怎么选|哪个好|选哪个|还是|\bvs\b'
 PITFALL_PATTERN = r'避坑|踩坑|缺点|误区|别买|不要买|别再|后悔'
 VIDEO_FIELDS = (
-    'id','title','pub','dur','play','like','cmt','fav','shares','finish_rate','sample_count','hook',
+    'id','title','author','pub','dur','play','like','cmt','fav','shares','finish_rate','sample_count','hook',
     'report','car_comments','comment_insights','transcript','idea_checks','url','source_note',
 )
 
@@ -166,6 +166,8 @@ def _period(items, baseline):
     previous = items[1] if len(items) >= 2 else {}
     delta = round(current['dur'] - previous['dur'], 1) if current['dur'] is not None and previous.get('dur') is not None else None
     return dict(video_id=current['id'], prev_video=previous or None, median_likes=baseline,
+                curr_title=current['title'], curr_likes=current['like'], curr_comments=current['cmt'],
+                prev_likes=previous.get('like'), prev_comments=previous.get('cmt'),
                 likes_diff_pct=_percentage(current['like'], previous.get('like')),
                 comments_diff_pct=_percentage(current['cmt'], previous.get('cmt')),
                 likes_vs_median_pct=_percentage(current['like'], baseline),

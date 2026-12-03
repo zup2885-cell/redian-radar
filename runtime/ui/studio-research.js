@@ -3,7 +3,6 @@
 
   const state = {
     confirmDeleteCreatorId: '',
-    researchingPoll: null,
   };
 
   function getRs() {
@@ -11,7 +10,6 @@
   }
 
   function openAddAccountModal() {
-    const { esc } = window.App;
     window.App.openModal(`
       <h2>添加对标抖音博主</h2>
       <form id="addAccForm" class="form">
@@ -31,8 +29,8 @@
         </div>
         <div class="form-grid">
           <label class="stack">粉丝数（可选，同步后自动更新）<input type="number" class="inp" name="followers" min="0" placeholder="例如：120000"></label>
-          <label class="stack">抓取范围
-            <select class="sel" name="mode"><option value="recent">近期作品</option><option value="365">近 365 天作品</option></select>
+          <label class="stack">分析方式
+            <select class="sel" name="mode"><option value="深拆">深拆（逐字稿+评论）</option><option value="数据">数据（仅公开指标）</option></select>
           </label>
         </div>
         <label class="stack">观察备注<input class="inp" name="note" placeholder="重点参考他的开头/剪辑节奏或评论区转化"></label>
@@ -47,13 +45,16 @@
       ev.preventDefault();
       const fd = new FormData(ev.currentTarget);
       try {
-        await window.App.api('/api/studio/accounts', 'POST', {
+        const created = await window.App.api('/api/studio/accounts', 'POST', {
           url: String(fd.get('url') || '').trim(),
           name: String(fd.get('name') || '').trim(),
+        });
+        const followersRaw = String(fd.get('followers') || '').trim();
+        await window.App.api(`/api/studio/accounts/${encodeURIComponent(created.id)}`, 'PATCH', {
           position: String(fd.get('position') || '').trim(),
-          mode: String(fd.get('mode') || 'recent'),
+          mode: String(fd.get('mode') || '深拆'),
           note: String(fd.get('note') || '').trim(),
-          followers: fd.get('followers') !== '' ? Number(fd.get('followers')) : null,
+          followers: followersRaw !== '' ? Number(followersRaw) : null,
         });
         window.App.closeModal();
         window.App.S.research = null;
@@ -69,6 +70,7 @@
 
   function openEditAccountModal(acc) {
     const { esc } = window.App;
+    const modeVal = acc.mode === '数据' ? '数据' : '深拆';
     window.App.openModal(`
       <h2>编辑对标博主：${esc(acc.name || acc.id)}</h2>
       <form id="editAccForm" class="form">
@@ -78,8 +80,8 @@
         </div>
         <div class="form-grid">
           <label class="stack">定位<input class="inp" name="position" value="${esc(acc.position || '')}" placeholder="如：头部标杆/同体量竞品"></label>
-          <label class="stack">抓取模式
-            <select class="sel" name="mode"><option value="recent" ${acc.mode !== '365' ? 'selected' : ''}>近期</option><option value="365" ${acc.mode === '365' ? 'selected' : ''}>365天</option></select>
+          <label class="stack">分析模式
+            <select class="sel" name="mode"><option value="深拆" ${modeVal === '深拆' ? 'selected' : ''}>深拆</option><option value="数据" ${modeVal === '数据' ? 'selected' : ''}>数据</option></select>
           </label>
         </div>
         <label class="stack">主页签名<input class="inp" name="signature" value="${esc(acc.signature || '')}" placeholder="博主公开主页简介"></label>
@@ -94,14 +96,15 @@
     document.getElementById('editAccForm')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const fd = new FormData(ev.currentTarget);
+      const followersRaw = String(fd.get('followers') || '').trim();
       try {
         await window.App.api(`/api/studio/accounts/${encodeURIComponent(acc.id)}`, 'PATCH', {
           name: String(fd.get('name') || '').trim(),
           position: String(fd.get('position') || '').trim(),
-          mode: String(fd.get('mode') || 'recent'),
+          mode: String(fd.get('mode') || '深拆'),
           note: String(fd.get('note') || '').trim(),
           signature: String(fd.get('signature') || '').trim(),
-          followers: fd.get('followers') !== '' ? Number(fd.get('followers')) : null,
+          followers: followersRaw !== '' ? Number(followersRaw) : null,
         });
         window.App.closeModal();
         window.App.S.research = null;
@@ -119,27 +122,33 @@
     const { S, esc, fmtNum, fmtPct } = window.App;
     const accounts = Array.isArray(rs.accounts) ? rs.accounts : [];
     const profileId = S.all?.profile_id || 'legacy';
-    const job = rs.job || {};
     const run = rs.run || {};
+    const runItems = Array.isArray(run.items) ? run.items : [];
+    const doneStatuses = new Set(['已读取', '已拆完', '超出范围']);
+    const totalTasks = runItems.length;
+    const doneTasks = runItems.filter((x) => doneStatuses.has(x.status)).length;
+    const pct = totalTasks > 0 ? Math.min(100, Math.round((doneTasks / totalTasks) * 100)) : 0;
+    const isRunning = run.status === 'running';
 
     const tableRows = accounts
       .map((a) => {
-        const paused = a.status === 'paused';
+        const paused = !a.enabled;
+        const modeVal = a.mode === '数据' ? '数据' : '深拆';
         const isConfirmDel = state.confirmDeleteCreatorId === String(a.id);
         const avatarUrl = `/api/workbench/creator-avatar?profile=${encodeURIComponent(profileId)}&id=${encodeURIComponent(a.id)}`;
         return `<tr>
           <td>
             <div class="rs-acc-cell">
               <img class="rs-acc-img" src="${avatarUrl}" alt="" onerror="this.style.visibility='hidden'">
-              <div style="min-width:0">
-                <div style="font-weight:700">${esc(a.name || a.id)}</div>
-                <div class="muted">粉丝 <b class="num">${fmtNum(a.fans)}</b>${a.signature ? ` · ${esc(window.App.shortText(a.signature, 18))}` : ''}</div>
+              <div style="min-width:0;overflow:hidden">
+                <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.name || a.id)}</div>
+                <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">粉丝 <b class="num">${fmtNum(a.fans)}</b>${a.signature ? ` · ${esc(a.signature)}` : ''}</div>
               </div>
             </div>
           </td>
-          <td><span class="badge ${paused ? 'warn' : 'ok'}">${paused ? '已停用' : '追踪中'}</span></td>
-          <td>${esc(a.position || '—')}</td>
-          <td class="num">${a.works_in_range ?? a.works ?? 0} / ${a.works ?? 0}</td>
+          <td><span class="badge ${paused ? 'warn' : 'ok'}">${esc(a.status || (paused ? '已暂停' : '已启用'))}</span></td>
+          <td style="max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.position || '')}">${esc(a.position || '—')}</td>
+          <td class="num">${a.works_in_range ?? a.works ?? 0}/${a.works ?? 0}</td>
           <td class="num"><b>${fmtNum(a.median_likes)}</b></td>
           <td class="num">${fmtNum(a.avg_likes)}</td>
           <td>
@@ -151,15 +160,15 @@
           <td class="num">${a.weekly_freq != null ? `${a.weekly_freq}条/周` : '—'}</td>
           <td>
             <div class="rs-mini-seg">
-              <button type="button" class="${a.mode !== '365' ? 'on' : ''}" data-acc-mode="${esc(a.id)}" data-mode="recent">近期</button>
-              <button type="button" class="${a.mode === '365' ? 'on' : ''}" data-acc-mode="${esc(a.id)}" data-mode="365">365</button>
+              <button type="button" class="${modeVal === '深拆' ? 'on' : ''}" data-acc-mode="${esc(a.id)}" data-mode="深拆">深拆</button>
+              <button type="button" class="${modeVal === '数据' ? 'on' : ''}" data-acc-mode="${esc(a.id)}" data-mode="数据">数据</button>
             </div>
           </td>
           <td>
-            <div class="row" style="gap:5px;flex-wrap:nowrap">
-              <button type="button" class="btn sm secondary" data-acc-report="${esc(a.id)}">深度报告</button>
+            <div class="row" style="gap:4px;flex-wrap:nowrap">
+              <button type="button" class="btn sm secondary" data-acc-report="${esc(a.id)}">报告</button>
               <button type="button" class="btn sm secondary" data-acc-edit="${esc(a.id)}">编辑</button>
-              <button type="button" class="btn sm secondary" data-acc-toggle="${esc(a.id)}" data-status="${paused ? 'enabled' : 'paused'}">${paused ? '启用' : '停用'}</button>
+              <button type="button" class="btn sm secondary" data-acc-toggle="${esc(a.id)}" data-next-enabled="${paused ? '1' : '0'}">${paused ? '启用' : '停用'}</button>
               ${isConfirmDel
                 ? `<button type="button" class="btn sm danger" data-acc-del-ok="${esc(a.id)}">删</button><button type="button" class="btn sm secondary" data-acc-del-no="${esc(a.id)}">消</button>`
                 : `<button type="button" class="btn sm danger" data-acc-del="${esc(a.id)}">移除</button>`}
@@ -168,10 +177,6 @@
         </tr>`;
       })
       .join('');
-
-    const totalTasks = Number(run.total || job.total || 0);
-    const doneTasks = Number(run.done || job.done || 0);
-    const pct = totalTasks > 0 ? Math.min(100, Math.round((doneTasks / totalTasks) * 100)) : 0;
 
     return `
       <div class="rs-accounts-grid">
@@ -183,13 +188,13 @@
                   <tr>
                     <th>对标账号 / 粉丝</th>
                     <th>状态</th>
-                    <th>角色定位</th>
-                    <th>作品 (范围内/总)</th>
-                    <th>赞中位数</th>
-                    <th>平均赞</th>
+                    <th>定位</th>
+                    <th>作品数</th>
+                    <th>赞中位</th>
+                    <th>均赞</th>
                     <th>爆款率 (≥2×)</th>
                     <th>更新频次</th>
-                    <th>范围</th>
+                    <th>方式</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -205,22 +210,28 @@
             <div class="card form" style="gap:10px">
               <div class="row" style="justify-content:space-between">
                 <b>研究队列控制</b>
-                <span class="badge ${run.running ? 'info' : 'ok'}">${run.running ? '运行中' : esc(job.status || '空闲')}</span>
+                <span class="badge ${isRunning ? 'info' : 'ok'}">${isRunning ? '运行中' : esc(run.status || '空闲')}</span>
               </div>
               <div class="rs-progress-track"><i style="width:${pct}%"></i></div>
-              <div class="muted">${esc(run.message || job.message || (totalTasks ? `已完成 ${doneTasks} / ${totalTasks}` : '选择下方账号开始抓取作品、逐字稿与评论样本'))}</div>
+              <div class="muted">${totalTasks ? `队列进度：${doneTasks} / ${totalTasks}` : '勾选下方对标账号启动逐条采集、拆解与总结'}</div>
+              ${runItems.length ? `<div class="modal-scroll" style="max-height:110px">
+                ${runItems.map((it) => `<div class="row" style="justify-content:space-between;font-size:12px">
+                  <span>${esc(it.name || it.id)}</span>
+                  <span class="badge">${esc(it.status || '')}</span>
+                </div>`).join('')}
+              </div>` : ''}
               <div class="stack" style="font-weight:500">参与研究账号
-                <div class="modal-scroll" style="max-height:170px">
-                  ${accounts.map((a) => `<label class="vb-check"><input type="checkbox" name="rs_pick" value="${esc(a.id)}" ${a.status !== 'paused' ? 'checked' : ''}> ${esc(a.name)}</label>`).join('')}
+                <div class="modal-scroll" style="max-height:150px">
+                  ${accounts.map((a) => `<label class="vb-check"><input type="checkbox" name="rs_pick" value="${esc(a.id)}" ${a.enabled ? 'checked' : ''}> ${esc(a.name)}</label>`).join('')}
                 </div>
               </div>
               <label class="vb-check"><input type="checkbox" id="rsAutoSummaryChk" checked> 研究完成后生成跨号总结</label>
-              <label class="vb-check"><input type="checkbox" id="rsKeepAwakeChk" checked> 任务期间防止 Mac 休眠</label>
+              <label class="vb-check"><input type="checkbox" id="rsKeepAwakeChk" ${run.keep_awake_supported ? 'checked' : 'disabled'}> 任务期间防止 Mac 休眠</label>
               <div class="actions" style="justify-content:flex-start">
-                ${run.running
+                ${isRunning
                   ? `<button type="button" class="btn warn sm" id="rsPauseBtn">暂停研究</button>`
-                  : `<button type="button" class="btn sm" id="rsStartBtn">开始深度研究</button><button type="button" class="btn secondary sm" id="rsResumeBtn">继续上次</button>`}
-                <button type="button" class="btn secondary sm" id="rsRunOnceBtn">单轮快刷</button>
+                  : `<button type="button" class="btn sm" id="rsStartBtn">开始深度研究</button>${runItems.length ? `<button type="button" class="btn secondary sm" id="rsResumeBtn">继续上次</button>` : ''}`}
+                <button type="button" class="btn secondary sm" id="rsRunOnceBtn">生成跨号对照</button>
               </div>
             </div>
           </div>
@@ -249,12 +260,15 @@
 
   function renderReport(rs) {
     const { S, esc, fmtNum, fmtPct, fmtDur, fmtSigned } = window.App;
-    const accounts = (rs.accounts || []).filter((a) => (a.creator_videos || []).length > 0 || a.status !== 'paused');
+    const accounts = (rs.accounts || []).filter((a) => (a.creator_videos || []).length > 0 || a.enabled);
     if (!accounts.length) {
       return '<div class="empty-box"><h3>暂无对标账号数据</h3><p>请先在「对标账号」页添加博主并采集作品后查看单号深度报告。</p></div>';
     }
     if (!accounts.some((a) => String(a.id) === String(S.reportCreatorId))) {
-      S.reportCreatorId = String(accounts[0].id);
+      const preferred = accounts.find((a) => a.enabled && (a.creator_videos || []).length >= 3)
+        || accounts.find((a) => a.enabled)
+        || accounts[0];
+      S.reportCreatorId = String(preferred.id);
     }
     const acc = accounts.find((a) => String(a.id) === String(S.reportCreatorId)) || accounts[0];
     const videos = Array.isArray(acc.creator_videos) ? acc.creator_videos : [];
@@ -264,13 +278,13 @@
     const rep = (rs.creator_reports && rs.creator_reports[String(acc.id)]) || {};
     const pc = rep.period_compare || {};
     const pair = rep.high_low_pair || null;
+    const pairDiffs = Array.isArray(pair?.differences) ? pair.differences : (Array.isArray(pair?.diffs) ? pair.diffs : []);
     const topVideos = Array.isArray(rep.top_videos) ? rep.top_videos : [];
     const portrait = rep.audience_portrait || {};
     const catStats = Array.isArray(rep.category_stats) ? rep.category_stats : [];
     const rhythm = rep.rhythm_trends || {};
     const availCats = Array.isArray(rs.available_categories) ? rs.available_categories : [];
 
-    // Compute per-creator title pattern & duration breakdown directly from creator_videos
     const tpMap = {};
     const durMap = {};
     const durBucket = (sec) => {
@@ -298,6 +312,11 @@
     const bestCat = catStats[0];
     const bestDur = durArr.slice().sort((a, b) => b.avg - a.avg)[0];
     const bestPat = tpArr.slice().sort((a, b) => b.avg - a.avg)[0];
+    const currTitle = pc.curr_title || videos[0]?.title || '';
+    const currLikes = pc.curr_likes ?? videos[0]?.like;
+    const currComments = pc.curr_comments ?? videos[0]?.cmt;
+    const prevLikes = pc.prev_likes ?? pc.prev_video?.like;
+    const prevComments = pc.prev_comments ?? pc.prev_video?.cmt;
 
     const tocItems = [
       ['sec-ov', '01', '核心表现概览'],
@@ -344,15 +363,15 @@
 
           <section class="rs-sec" id="sec-pc">
             <div class="rs-sec-head"><h2>02 · 与上期对比</h2><span class="muted">最新一条作品 vs 上一条同期表现</span></div>
-            ${pc.curr_title ? `
+            ${currTitle ? `
               <div class="rs-kpis">
                 <div class="rs-kpi"><b class="num">${fmtSigned(pc.likes_diff_pct, '%')}</b><small>点赞环比变化</small></div>
                 <div class="rs-kpi"><b class="num">${fmtSigned(pc.comments_diff_pct, '%')}</b><small>评论环比变化</small></div>
                 <div class="rs-kpi"><b class="num">${fmtSigned(pc.duration_diff_s, '秒')}</b><small>时长差值</small></div>
               </div>
               <div class="rs-pair-grid">
-                <div class="rs-pair-card high"><b>本期最新：${esc(pc.curr_title)}</b><div class="muted">点赞 ${fmtNum(pc.curr_likes)} · 评论 ${fmtNum(pc.curr_comments)}</div>${pc.curr_hook ? `<div class="quote-box">开场：${esc(pc.curr_hook)}</div>` : ''}</div>
-                <div class="rs-pair-card"><b>上一期：${esc(pc.prev_title || '无更早对比作品')}</b><div class="muted">点赞 ${fmtNum(pc.prev_likes)} · 评论 ${fmtNum(pc.prev_comments)}</div>${pc.prev_hook ? `<div class="quote-box">开场：${esc(pc.prev_hook)}</div>` : ''}</div>
+                <div class="rs-pair-card high"><b>本期最新：${esc(currTitle)}</b><div class="muted">点赞 ${fmtNum(currLikes)} · 评论 ${fmtNum(currComments)}</div>${pc.curr_hook ? `<div class="quote-box">开场：${esc(pc.curr_hook)}</div>` : ''}</div>
+                <div class="rs-pair-card"><b>上一期：${esc(pc.prev_title || '无更早对比作品')}</b><div class="muted">点赞 ${fmtNum(prevLikes)} · 评论 ${fmtNum(prevComments)}</div>${pc.prev_hook ? `<div class="quote-box">开场：${esc(pc.prev_hook)}</div>` : ''}</div>
               </div>
             ` : '<div class="muted">需要该博主至少 2 条含发布时间的作品才能对比环比变化。</div>'}
           </section>
@@ -364,15 +383,15 @@
               <tbody>
                 ${topVideos.map((v) => `<tr>
                   <td><b>${esc(v.title || '')}</b></td>
-                  <td class="muted">${esc(v.pub || '')}</td>
-                  <td>
+                  <td class="nw muted">${esc(window.App.shortDate(v.pub || ''))}</td>
+                  <td class="nw">
                     <select class="sel" style="padding:3px 6px;font-size:12px" data-vid-cat="${esc(v.id)}">
                       ${[v.category, ...availCats].filter((x, i, a) => x && a.indexOf(x) === i).map((c) => `<option value="${esc(c)}" ${v.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
                     </select>
                   </td>
                   <td class="num">${fmtNum(v.like)} / ${fmtNum(v.cmt)}</td>
                   <td class="num"><span class="badge ${Number(v.ratio || 0) >= 2 ? 'ok' : ''}">${v.ratio != null ? `${v.ratio}×` : '—'}</span></td>
-                  <td><a class="text-btn" href="#hen/vid=${encodeURIComponent(v.id)}">拆解</a></td>
+                  <td class="nw"><a class="text-btn" href="#hen/vid=${encodeURIComponent(v.id)}">拆解</a></td>
                 </tr>`).join('')}
               </tbody>
             </table>
@@ -383,19 +402,19 @@
             ${pair ? `
               <div class="rs-pair-grid">
                 <div class="rs-pair-card high">
-                  <span class="badge ok">最高表现 (${pair.high.ratio != null ? `${pair.high.ratio}×` : fmtNum(pair.high.like)}赞)</span>
+                  <span class="badge ok">最高表现 (${pair.high.ratio != null ? `${pair.high.ratio}×` : `${fmtNum(pair.high.like)}赞`})</span>
                   <b>${esc(pair.high.title)}</b>
                   <div class="muted">赞 ${fmtNum(pair.high.like)} · 评 ${fmtNum(pair.high.cmt)} · 时长 ${fmtDur(pair.high.dur)} · ${esc(pair.high.title_pattern || '')}</div>
                   ${pair.high.hook ? `<div class="quote-box">开场：${esc(pair.high.hook)}</div>` : ''}
                 </div>
                 <div class="rs-pair-card low">
-                  <span class="badge warn">最低表现 (${pair.low.ratio != null ? `${pair.low.ratio}×` : fmtNum(pair.low.like)}赞)</span>
+                  <span class="badge warn">最低表现 (${pair.low.ratio != null ? `${pair.low.ratio}×` : `${fmtNum(pair.low.like)}赞`})</span>
                   <b>${esc(pair.low.title)}</b>
                   <div class="muted">赞 ${fmtNum(pair.low.like)} · 评 ${fmtNum(pair.low.cmt)} · 时长 ${fmtDur(pair.low.dur)} · ${esc(pair.low.title_pattern || '')}</div>
                   ${pair.low.hook ? `<div class="quote-box">开场：${esc(pair.low.hook)}</div>` : ''}
                 </div>
               </div>
-              ${Array.isArray(pair.diffs) && pair.diffs.length ? `<div class="rs-finding"><h3>真实字段差异对比</h3>${pair.diffs.map((d) => `<p>• ${esc(d)}</p>`).join('')}</div>` : ''}
+              ${pairDiffs.length ? `<div class="rs-finding"><h3>真实字段差异对比</h3>${pairDiffs.map((d) => `<p>• ${esc(d)}</p>`).join('')}</div>` : ''}
             ` : '<div class="muted">样本不足 2 条或赞数缺失，无法构成高低对比对子。</div>'}
           </section>
 
@@ -418,7 +437,7 @@
             <div class="rs-sec-head"><h2>08 · 更新节奏与高产时段 (北京时间)</h2></div>
             <div class="rs-pair-grid">
               <div><div class="muted" style="margin-bottom:6px">月度发片趋势</div>${renderHbars(rhythm.by_month, 'month', 'count', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}</div>
-              <div><div class="muted" style="margin-bottom:6px">发布时段分布</div>${renderHbars(rhythm.by_hour_bucket, 'bucket', 'count', (x) => `${x.count}条`)}</div>
+              <div><div class="muted" style="margin-bottom:6px">发布时段分布</div>${renderHbars(rhythm.by_hour_bucket, 'hour_bucket', 'count', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}</div>
             </div>
           </section>
 
@@ -454,6 +473,7 @@
     const sa = rs.summary_analytics || {};
     const ov = sa.overview || {};
     const wk = S.weeklyPeriod === 'previous' ? (rs.weekly_previous || {}) : (rs.weekly_current || {});
+    const wkReport = wk.saved?.report || null;
     const hit = sa.likely_hit || {};
     const flop = sa.likely_flop || {};
     const timing = sa.publish_timing || {};
@@ -474,39 +494,39 @@
 
         <section class="rs-sec">
           <div class="rs-sec-head">
-            <h2>02 · 每周对标复盘周报</h2>
+            <h2>02 · 每周对标复盘周报 ${wk.week_start ? `<span class="muted" style="font-size:12px;font-weight:400">(${esc(wk.week_start)} ~ ${esc(wk.week_end)})</span>` : ''}</h2>
             <div class="row">
               <button type="button" class="chip ${S.weeklyPeriod === 'current' ? 'on' : ''}" data-wk-period="current">本周</button>
               <button type="button" class="chip ${S.weeklyPeriod === 'previous' ? 'on' : ''}" data-wk-period="previous">上周</button>
               <button type="button" class="btn sm secondary" id="rsGenWeeklyBtn">刷新周报</button>
             </div>
           </div>
-          ${wk.summary || wk.text || (Array.isArray(wk.highlights) && wk.highlights.length)
+          ${wkReport && Array.isArray(wkReport.findings)
             ? `<div class="rs-finding">
-                ${wk.title ? `<h3>${esc(wk.title)}</h3>` : ''}
-                ${wk.summary || wk.text ? `<p>${esc(wk.summary || wk.text)}</p>` : ''}
-                ${Array.isArray(wk.highlights) ? wk.highlights.map((h) => `<p>• ${esc(h)}</p>`).join('') : ''}
+                <h3>本周已归档拆解发现 (${wk.source_count || 0} 作品 / ${wk.observation_count || 0} 观察点)</h3>
+                ${wkReport.findings.map((f) => `<p>• <b>${esc(f.point || '')}：</b>${esc(f.action || '')}</p>`).join('')}
+                ${wkReport.limits ? `<div class="muted">${esc(wkReport.limits)}</div>` : ''}
               </div>`
-            : '<div class="muted">暂无本周期周报缓存，点击「刷新周报」按最新采集样本生成复盘。</div>'}
+            : `<div class="muted">本周期已有 ${wk.source_count || 0} 条作品 / ${wk.observation_count || 0} 个观察点。${wk.ready ? '点击右上「刷新周报」即可生成周期总结。' : '（周期汇总至少需要该周完成 2 条作品和 3 条有依据拆解。）'}</div>`}
         </section>
 
         <section class="rs-sec">
           <div class="rs-sec-head"><h2>03 · 高概率跑出作品特征 (≥1.5× 中位数)</h2></div>
-          ${hit.traits ? `<div class="rs-kpis">
-            <div class="rs-kpi"><b class="num">${hit.traits.avg_title_len || '—'} 字</b><small>平均标题字数</small></div>
-            <div class="rs-kpi"><b class="num">${fmtPct(hit.traits.question_ratio_pct)}</b><small>疑问/设问占比</small></div>
-            <div class="rs-kpi"><b>${esc(hit.traits.top_duration_bucket || '—')}</b><small>主爆发时长带</small></div>
-            <div class="rs-kpi"><b>${esc((hit.traits.top_categories || []).join(' / ') || '—')}</b><small>高发品类</small></div>
-          </div>` : ''}
-          ${Array.isArray(hit.items) && hit.items.length ? `<table class="rs-data-table"><thead><tr><th>高表现作品</th><th>作者</th><th>品类</th><th>赞 / 倍率</th></tr></thead><tbody>
-            ${hit.items.slice(0, 6).map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.creator_name)}</td><td>${esc(x.category)}</td><td class="num">${fmtNum(x.like)} (${x.ratio}×)</td></tr>`).join('')}
+          <div class="rs-kpis">
+            <div class="rs-kpi"><b class="num">${hit.avg_title_len != null ? `${hit.avg_title_len} 字` : '—'}</b><small>平均标题字数</small></div>
+            <div class="rs-kpi"><b class="num">${fmtPct(hit.question_ratio_pct)}</b><small>疑问/设问占比</small></div>
+            <div class="rs-kpi"><b>${esc(hit.top_duration_bucket || '—')}</b><small>主爆发时长带</small></div>
+            <div class="rs-kpi"><b>${esc((hit.top_categories || []).join(' / ') || '—')}</b><small>高发品类</small></div>
+          </div>
+          ${Array.isArray(hit.videos) && hit.videos.length ? `<table class="rs-data-table"><thead><tr><th>高表现作品</th><th>作者</th><th>品类</th><th>赞 / 倍率</th></tr></thead><tbody>
+            ${hit.videos.slice(0, 6).map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.author || '—')}</td><td>${esc(x.category)}</td><td class="num">${fmtNum(x.like)} (${x.ratio}×)</td></tr>`).join('')}
           </tbody></table>` : '<div class="muted">暂无满足 ≥1.5× 的样本。</div>'}
         </section>
 
         <section class="rs-sec">
-          <div class="rs-sec-head"><h2>04 · 低赞冷片共性提醒 (≤0.7× 中位数)</h2><span class="muted">${esc(flop.disclaimer || '仅代表相对该账号中位赞的互动波动，不代表完播率')}</span></div>
-          ${Array.isArray(flop.items) && flop.items.length ? `<table class="rs-data-table"><thead><tr><th>低赞样本</th><th>作者</th><th>时长</th><th>赞 / 倍率</th></tr></thead><tbody>
-            ${flop.items.slice(0, 6).map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.creator_name)}</td><td>${fmtDur(x.dur)}</td><td class="num">${fmtNum(x.like)} (${x.ratio}×)</td></tr>`).join('')}
+          <div class="rs-sec-head"><h2>04 · 低赞冷片共性提醒 (≤0.7× 中位数)</h2><span class="muted">${esc(flop.disclaimer || '仅代表相对该账号中位赞的互动波动')}</span></div>
+          ${Array.isArray(flop.videos) && flop.videos.length ? `<table class="rs-data-table"><thead><tr><th>低赞样本</th><th>作者</th><th>时长</th><th>赞 / 倍率</th></tr></thead><tbody>
+            ${flop.videos.slice(0, 6).map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.author || '—')}</td><td>${fmtDur(x.dur)}</td><td class="num">${fmtNum(x.like)} (${x.ratio}×)</td></tr>`).join('')}
           </tbody></table>` : '<div class="muted">当前范围无低赞冷片。</div>'}
         </section>
 
@@ -517,12 +537,12 @@
 
         <section class="rs-sec">
           <div class="rs-sec-head"><h2>06 · 跨号标题句式排行</h2></div>
-          ${renderHbars(sa.title_patterns, 'pattern', 'avg_likes', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}
+          ${renderHbars(sa.title_patterns, 'title_pattern', 'avg_likes', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}
         </section>
 
         <section class="rs-sec">
           <div class="rs-sec-head"><h2>07 · 最佳视频时长分布</h2></div>
-          ${renderHbars(sa.duration_buckets, 'bucket', 'avg_likes', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}
+          ${renderHbars(sa.duration_buckets, 'duration_bucket', 'avg_likes', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}
         </section>
 
         <section class="rs-sec">
@@ -535,7 +555,7 @@
           <table class="rs-data-table">
             <thead><tr><th>博主</th><th>作品数</th><th>周更频次</th><th>平均间隔</th><th>最新一条</th></tr></thead>
             <tbody>
-              ${(sa.update_frequency || []).map((u) => `<tr><td><b>${esc(u.name)}</b></td><td class="num">${u.works}</td><td class="num">${u.weekly_freq != null ? `${u.weekly_freq}/周` : '—'}</td><td class="num">${u.avg_gap_days != null ? `${u.avg_gap_days}天` : '—'}</td><td class="muted">${esc(u.latest_pub || '—')}</td></tr>`).join('')}
+              ${(sa.update_frequency || []).map((u) => `<tr><td><b>${esc(u.name)}</b></td><td class="num">${u.works}</td><td class="num">${u.weekly_freq != null ? `${u.weekly_freq}/周` : '—'}</td><td class="num">${u.avg_gap_days != null ? `${u.avg_gap_days}天` : '—'}</td><td class="muted">${esc(window.App.shortDate(u.latest_pub || ''))}</td></tr>`).join('')}
             </tbody>
           </table>
         </section>
@@ -543,7 +563,7 @@
         <section class="rs-sec">
           <div class="rs-sec-head"><h2>10 · 黄金发布时段与星期分布</h2></div>
           <div class="rs-pair-grid">
-            <div><div class="muted" style="margin-bottom:6px">全库时段分布 (CST)</div>${renderHbars(timing.by_hour_bucket, 'bucket', 'count', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}</div>
+            <div><div class="muted" style="margin-bottom:6px">全库时段分布 (CST)</div>${renderHbars(timing.by_hour_bucket, 'hour_bucket', 'count', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}</div>
             <div><div class="muted" style="margin-bottom:6px">全库星期分布</div>${renderHbars(timing.by_weekday, 'weekday', 'count', (x) => `${x.count}条 · 均赞 ${fmtNum(x.avg_likes)}`)}</div>
           </div>
         </section>
@@ -561,8 +581,16 @@
         <section class="rs-sec">
           <div class="rs-sec-head"><h2>12 · 跨号 AI 横向对比总结</h2></div>
           ${comparisons.length
-            ? comparisons.map((c) => `<div class="rs-finding"><h3>${esc(c.title || '跨号研究发现')}</h3><p>${esc(c.summary || c.content || '')}</p></div>`).join('')
-            : '<div class="muted">在「对标账号」页勾选至少 2 位博主点击「开始深度研究」并勾选生成总结，这里会写入横向方法论结论。</div>'}
+            ? comparisons.map((c) => {
+                const findings = Array.isArray(c.report?.findings) ? c.report.findings : [];
+                return `<div class="rs-finding">
+                  <div class="row" style="justify-content:space-between"><h3>${esc(c.title || '跨号研究发现')}</h3><span class="badge">${esc(c.status || '')}</span></div>
+                  ${findings.length
+                    ? findings.map((f) => `<p>• <b>${esc(f.point || '')}：</b>${esc(f.action || '')}</p>`).join('')
+                    : `<p class="muted">${esc(c.error || '等待模型生成对比报告')}</p>`}
+                </div>`;
+              }).join('')
+            : '<div class="muted">在「对标账号」页勾选至少 2 位博主点击「生成跨号对照」或「开始深度研究」并勾选总结，这里会写入横向方法论结论。</div>'}
         </section>
       </div>
     `;
@@ -625,7 +653,9 @@
 
     if (!rs) return;
 
-    // Compare actions
+    const accMap = {};
+    (rs.accounts || []).forEach((a) => { accMap[String(a.id)] = a; });
+
     host.querySelectorAll('[data-acc-report]').forEach((btn) => {
       btn.addEventListener('click', () => {
         S.reportCreatorId = btn.dataset.accReport;
@@ -635,15 +665,19 @@
 
     host.querySelectorAll('[data-acc-edit]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const acc = (rs.accounts || []).find((a) => String(a.id) === String(btn.dataset.accEdit));
+        const acc = accMap[String(btn.dataset.accEdit)];
         if (acc) openEditAccountModal(acc);
       });
     });
 
     host.querySelectorAll('[data-acc-toggle]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        const nextEnabled = btn.dataset.nextEnabled === '1';
         try {
-          await api(`/api/studio/accounts/${encodeURIComponent(btn.dataset.accToggle)}`, 'PATCH', { status: btn.dataset.status });
+          await api(`/api/studio/accounts/${encodeURIComponent(btn.dataset.accToggle)}`, 'PATCH', {
+            enabled: nextEnabled,
+            status: nextEnabled ? '已启用' : '已暂停',
+          });
           await loadAll(true);
           await loadResearch(true);
           await renderCurrentRoute();
@@ -693,7 +727,6 @@
       });
     });
 
-    // Research Queue
     const pickedCreators = () => Array.from(host.querySelectorAll('input[name="rs_pick"]:checked')).map((i) => i.value);
     host.querySelector('#rsStartBtn')?.addEventListener('click', async () => {
       const creators = pickedCreators();
@@ -701,17 +734,16 @@
         toast('请至少勾选一位对标账号', 'warn');
         return;
       }
+      const modes = Object.fromEntries(creators.map((id) => [id, accMap[id]?.mode === '数据' ? '数据' : '深拆']));
       try {
         await api('/api/studio/research/start', 'POST', {
           creators,
-          modes: ['profile', 'comments'],
-          range: S.researchRange || 30,
+          modes,
+          range: Number(S.researchRange) || 0,
           auto_summary: Boolean(host.querySelector('#rsAutoSummaryChk')?.checked),
           keep_awake: Boolean(host.querySelector('#rsKeepAwakeChk')?.checked),
         });
-        await loadResearch(true);
-        await renderCurrentRoute();
-        toast('深度研究队列已启动');
+        window.App.pollGrab('对标账号深度研究');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -720,9 +752,7 @@
     host.querySelector('#rsResumeBtn')?.addEventListener('click', async () => {
       try {
         await api('/api/studio/research/start', 'POST', { resume: true });
-        await loadResearch(true);
-        await renderCurrentRoute();
-        toast('已继续未完成研究');
+        window.App.pollGrab('继续对标账号研究');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -730,10 +760,10 @@
 
     host.querySelector('#rsPauseBtn')?.addEventListener('click', async () => {
       try {
-        await api('/api/studio/research/pause', 'POST', {});
+        await api('/api/studio/research/pause', 'POST', { paused: true });
         await loadResearch(true);
         await renderCurrentRoute();
-        toast('已暂停研究队列');
+        toast('已请求暂停研究队列');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -741,24 +771,18 @@
 
     host.querySelector('#rsRunOnceBtn')?.addEventListener('click', async () => {
       const creators = pickedCreators();
-      if (!creators.length) {
-        toast('请先勾选账号', 'warn');
+      if (creators.length < 2) {
+        toast('生成跨号最新对照请至少勾选 2 位博主', 'warn');
         return;
       }
       try {
-        const res = await api('/api/studio/research/run', 'POST', { creators });
-        if (res.running) window.App.pollGrab('刷新对标账号作品');
-        else {
-          await loadResearch(true);
-          await renderCurrentRoute();
-          toast('单轮刷新完成');
-        }
+        await api('/api/studio/research/run', 'POST', { creators });
+        window.App.pollGrab('跨号最新作品对照');
       } catch (err) {
         toast(err.message, 'err');
       }
     });
 
-    // Report view controls
     host.querySelector('#rsReportCreatorSel')?.addEventListener('change', (ev) => {
       S.reportCreatorId = ev.target.value;
       S.reportVideoId = '';
@@ -789,7 +813,6 @@
       });
     });
 
-    // Summary & weekly controls
     host.querySelectorAll('[data-wk-period]').forEach((btn) => {
       btn.addEventListener('click', () => {
         S.weeklyPeriod = btn.dataset.wkPeriod;
@@ -799,13 +822,16 @@
 
     host.querySelector('#rsGenWeeklyBtn')?.addEventListener('click', async () => {
       try {
-        await api('/api/workbench/weekly-generate', 'POST', {
+        const res = await api('/api/workbench/weekly-generate', 'POST', {
           profile_id: S.all?.profile_id || 'legacy',
           week: S.weeklyPeriod || 'current',
         });
-        await loadResearch(true);
-        await renderCurrentRoute();
-        toast('已重新生成周期周报');
+        if (res.name) {
+          window.App.pollGrab('生成每周汇总');
+        } else {
+          await loadResearch(true);
+          await renderCurrentRoute();
+        }
       } catch (err) {
         toast(err.message, 'err');
       }

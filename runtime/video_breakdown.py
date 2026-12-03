@@ -968,6 +968,12 @@ def build(db, pid, tracked_videos):
             'top_comments': ci.get('top_comments') or [],
             'repeated_questions': repeated_enriched,
             'missing_likes': ci.get('missing_likes', 0),
+            'intent_breakdown': ci.get('intent_breakdown'),
+            'facet_counts': ci.get('facet_counts') or [],
+            'all_samples': [
+                {'id': str(c.get('id') or ''), 'text': str(c.get('text') or ''), 'likes': c.get('likes'), 'replies': c.get('replies')}
+                for c in comments[:80] if isinstance(c, dict) and str(c.get('text') or '').strip()
+            ],
         }
         last_error = str(item_errors.get(raw_v['id']) or '').strip()
         if not last_error and ev.get('status') in ('partial', 'failed') and (ev.get('error') or '').strip():

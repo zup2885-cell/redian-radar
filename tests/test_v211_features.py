@@ -355,3 +355,47 @@ class V211Features(unittest.TestCase):
         self.assertEqual(args[:2],['/usr/bin/osascript','-e'])
         self.assertEqual(args[-1],text)
         self.assertNotIn(text,args[2])
+
+    def test_frontend_contract_fields_and_ui_assets(self):
+        pid, _ = self.new_persona()
+        epoch = int(self.radar.now().timestamp()) - 3600
+        vid = self.save_video(pid, index=1, title='AI 剪辑对比', likes=300, epoch=epoch, duration=95)
+        cid = self.monitor.add_creator(self.db, dict(profile_id=pid, url='https://www.douyin.com/user/MS4wLjABContract'))['id']
+        self.db.execute(
+            'insert into monitored_videos(creator_id,video_id,first_seen,published_epoch,state) values(?,?,?,?,\'done\')',
+            (cid, vid, epoch, epoch),
+        )
+        self.save_comments(pid, vid)
+
+        all_payload = self.api.all_data(self.db, pid)
+        self.assertIn('persona', all_payload)
+        self.assertFalse(all_payload['persona']['is_auto_track'])
+        for key in ('IP名称', '一句话定位', '目标受众', '内容支柱', '雷达关键词', '口吻样本', '禁区', '主页链接'):
+            self.assertIn(key, all_payload['persona'])
+
+        res_payload = self.api.read(self.db, '/research', {'range': '30'}, {})
+        self.assertEqual(res_payload['range_days'], 30)
+        cvids = res_payload['accounts'][0]['creator_videos']
+        self.assertIn('author', cvids[0])
+        self.assertEqual(res_payload['creator_reports'][cid]['period_compare']['curr_title'], 'AI 剪辑对比')
+
+        vb_payload = self.breakdown.build(self.db, pid, self.api.library(self.db, pid))
+        ci = vb_payload['items'][0]['comment_insights']
+        self.assertIn('intent_breakdown', ci)
+        self.assertIn('facet_counts', ci)
+        self.assertGreaterEqual(len(ci.get('all_samples') or []), 1)
+
+        real_ui = Path(__file__).resolve().parents[1] / 'runtime' / 'ui'
+        http = self.enterContext(self.server.ThreadingHTTPServer(('127.0.0.1', 0), self.server.Handler))
+        self.enterContext(patch.object(self.server, 'UI', real_ui))
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(http.shutdown)
+        for asset in ('/', '/studio-design.css', '/studio-core.js', '/studio-hot.js', '/studio-breakdown.js', '/studio-home.js', '/studio-research.js'):
+            with closing(HTTPConnection('127.0.0.1', http.server_port, timeout=5)) as conn:
+                conn.request('GET', asset)
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 200, asset)
+                self.assertEqual(resp.getheader('Cache-Control'), 'no-store', asset)
