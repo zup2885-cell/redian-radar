@@ -6,7 +6,6 @@ import json
 import math
 from pathlib import Path
 import re
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -180,6 +179,7 @@ def profile_signature(db, pid):
     row = db.execute('select updated_at from research_profiles where id=?', (pid,)).fetchone()
     profile_updated_at = str(row['updated_at'] or '') if row else ''
     payload = {
+        'persona': workbench.persona(db, pid),
         'field': str(prof.get('field') or '').strip(),
         'audience': str(prof.get('audience') or '').strip(),
         'keywords': sorted(str(k).strip() for k in (prof.get('keywords') or []) if str(k).strip()),
@@ -285,7 +285,7 @@ def is_report_stale(db, pid, vid, ev, sig, current_transcript='', current_commen
     conf_epoch = latest.parse_epoch(sig.get('confirmed_at') or '')
     if conf_epoch is not None and (rep_epoch is None or rep_epoch < conf_epoch):
         day_label = report_at[:10] if report_at else '历史'
-        return True, 'profile', f'旧定位拆解（{day_label} 生成，早于当前汽车三方向确认），建议按当前方向重拆。'
+        return True, 'profile', f'旧定位拆解（{day_label} 生成，早于当前方向确认），建议按当前方向重拆。'
     upd_epoch = latest.parse_epoch(sig.get('updated_at') or '')
     if upd_epoch is not None and rep_epoch is not None and rep_epoch + 60 < upd_epoch:
         day_label = report_at[:10] if report_at else '历史'
@@ -501,13 +501,7 @@ def create_local_video(db, pid, filename, title='', author=''):
 
 
 def _find_ffmpeg():
-    found = shutil.which('ffmpeg')
-    if found:
-        return found
-    for candidate in ('/Users/m3air/.local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'):
-        if Path(candidate).is_file():
-            return candidate
-    return None
+    return radar.find_ffmpeg()
 
 
 def _invoke_whisper(media_path, language='zh'):

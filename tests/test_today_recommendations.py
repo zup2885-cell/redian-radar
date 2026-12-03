@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 import base64
-import subprocess
+from unittest.mock import patch
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,14 +58,16 @@ class Selection(unittest.TestCase):
 class Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.path = Path(TEST_DATA.name) / 'radar.sqlite3'
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.path = root / 'radar.sqlite3'
         with sqlite3.connect('file:/Users/m3air/Library/Application Support/BaokuanRadar/radar.sqlite3?mode=ro', uri=True) as source:
             with sqlite3.connect(cls.path) as target:
                 source.backup(target)
         cls.radar = importlib.import_module('radar')
-        assert cls.radar.DATA == Path(TEST_DATA.name).resolve(), 'Refuse tests against any other database'
+        cls.enterClassContext(patch.object(cls.radar,'DATA',root))
         cls.api = importlib.import_module('studio_api')
         cls.db = cls.radar.connect()
+        cls.addClassCleanup(cls.db.close)
         cls.api.init_schema(cls.db)
         cls.pid = cls.api.current(cls.db)
         p = cls.api.workbench.profile(cls.db,cls.pid)
@@ -124,18 +126,12 @@ class Integration(unittest.TestCase):
         # The copied production account is never the synthetic test account.
         self.radar.put(self.db, 'own_account:' + self.pid, {})
         end = date.fromisoformat(self.radar.today()) - timedelta(days=1)
-        script = '''from openpyxl import Workbook
-from io import BytesIO
-from datetime import date,timedelta
-import sys
-w=Workbook();s=w.active;s.append(['日期','总粉丝量','粉丝净增','吸粉量','脱粉量','回访粉丝量'])
-end=date.fromisoformat(sys.argv[1])
-for i,n in enumerate([101,101,100,99,99,99,99]):
- net=-1 if i in (2,3) else 0
- s.append([(end-timedelta(days=6-i)).isoformat(),n,net,0,-net,0])
-b=BytesIO();w.save(b);sys.stdout.buffer.write(b.getvalue())
-'''
-        raw = subprocess.check_output([str(Path.home()/'Library/Application Support/TzFilmDouyin/venv/bin/python'), '-B','-c',script,end.isoformat()])
+        from test_v211_features import xlsx_fixture
+        rows = [own.HEADERS]
+        for i, fans in enumerate([101,101,100,99,99,99,99]):
+            net = -1 if i in (2,3) else 0
+            rows.append([(end-timedelta(days=6-i)).isoformat(),fans,net,0,-net,0])
+        raw = xlsx_fixture(rows)
         own.bind(self.db,self.pid,dict(account_id='test-owned',name='隔离测试账号',track='汽车'))
         body=dict(account_id='test-owned',file_base64=base64.b64encode(raw).decode())
         preview=own.import_export(self.db,self.pid,body,preview=True)['preview']

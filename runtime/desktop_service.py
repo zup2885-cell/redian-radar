@@ -13,7 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent
 PORT = 8777
 URL = f'http://127.0.0.1:{PORT}'
-VERSION = '2.10.13'
+VERSION = '2.11.0'
 
 
 def read_json(path):

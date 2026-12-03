@@ -108,7 +108,7 @@ def reset_content(db,backup_path):
     init_schema(db)
 
 
-def accept_many(db,creator_id,items,source='Qovia 最新作品列表',checked_at=None):
+def accept_many(db,creator_id,items,source='Qovia 最新作品列表',checked_at=None,profile=None):
     """Save a creator's continuous video history without deleting previous works."""
     creator=db.execute('select * from monitored_creators where id=?',(creator_id,)).fetchone()
     if not creator:raise ValueError('找不到这个博主。')
@@ -156,6 +156,8 @@ def accept_many(db,creator_id,items,source='Qovia 最新作品列表',checked_at
     author_name=next((item.get('author','') for item in valid if item.get('author')),'')
     db.execute("update monitored_creators set display_name=coalesce(nullif(?,''),display_name),last_complete=?,last_attempt=?,last_error='' where id=?",
                (author_name,now,now,creator_id))
+    import monitor
+    monitor.update_public_profile(db, creator_id, profile)
     db.commit()
     import collection
     recent_new=[vid for vid,epoch in new_ids if now-epoch<=30*86400][:3]
@@ -207,7 +209,7 @@ def fetch_creator(db,creator_id,requester=None,token=None):
     if not isinstance(doc,dict) or not isinstance(doc.get('items'),list):raise ValueError('作品列表返回格式不正确。')
     items=select_videos(doc['items'],uid)
     if not items:raise ValueError('本次列表中没有可核对发布时间的视频；生活照片不会作为视频导入。')
-    return accept_many(db,creator_id,items)['latest_id']
+    return accept_many(db,creator_id,items,profile=doc.get('profile'))['latest_id']
 
 
 def slot(db,vid):

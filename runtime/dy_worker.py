@@ -98,8 +98,12 @@ def creator_profile(user,uid,query_uid=''):
         if isinstance(urls,list):
             avatar=next((x for x in urls if isinstance(x,str) and x.startswith('https://') and len(x)<=4096),'')
         if avatar:break
-    if not name.strip() and not avatar:return None
-    return {'name':name.strip()[:150],'avatar_url':avatar}
+    followers = counter(user.get('follower_count'))
+    if followers is None:
+        followers = counter(user.get('mplatform_followers_count'))
+    signature = str(user.get('signature') or '').strip()[:300]
+    if not name.strip() and not avatar and followers is None and not signature:return None
+    return {'name':name.strip()[:150],'avatar_url':avatar,'followers':followers,'signature':signature}
 
 
 def feed_failure(body):

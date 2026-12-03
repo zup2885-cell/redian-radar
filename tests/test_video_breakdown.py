@@ -1,19 +1,16 @@
 """Isolated unit & integration tests for 视频拆解 (video_breakdown)."""
 import json
-import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class VideoBreakdownTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp_dir = Path(tempfile.mkdtemp(prefix='baokuan_vb_test_'))
-        # Set BAOKUAN_DATA BEFORE importing runtime modules to guarantee production isolation.
-        os.environ['BAOKUAN_DATA'] = str(cls.tmp_dir)
+        cls.tmp_dir = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='baokuan_vb_test_')))
         root = Path(__file__).resolve().parents[1]
         if str(root / 'runtime') not in sys.path:
             sys.path.insert(0, str(root / 'runtime'))
@@ -26,6 +23,7 @@ class VideoBreakdownTests(unittest.TestCase):
         import monitor
         import track_hot
 
+        cls.enterClassContext(patch.multiple(radar, DATA=cls.tmp_dir, DY_STATE=cls.tmp_dir/'dy-account', MEDIA=cls.tmp_dir/'media'))
         cls.radar = radar
         cls.studio_api = studio_api
         cls.vb = video_breakdown
@@ -35,15 +33,12 @@ class VideoBreakdownTests(unittest.TestCase):
         cls.monitor = monitor
         cls.track_hot = track_hot
 
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
-
     def _fresh_db(self):
         db_file = self.tmp_dir / 'radar.sqlite3'
         if db_file.exists():
             db_file.unlink()
         db = self.radar.connect()
+        self.addCleanup(db.close)
         self.studio_api.init_schema(db)
         pid = self.studio_api.current(db)
         self.radar.put(db, 'latest_only', True)

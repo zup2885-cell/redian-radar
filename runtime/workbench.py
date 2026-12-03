@@ -101,19 +101,50 @@ def profile(db, ident):
     return json.loads(row[0])
 
 
+PERSONA_FIELDS = {
+    '身份背景': 'identity_bg', '内容支柱': 'pillars', '表达风格': 'style',
+    '时长偏好': 'duration_preference', '口吻样本': 'voice_sample',
+    '常用标题句式': 'title_patterns', '变现方式': 'monetization',
+    '适合的选题': 'fit_topics', '主页链接': 'homepage_url',
+}
+PROFILE_FIELDS = {'id','name','field','audience','format','keywords','creators','materials','constraints'} | set(PERSONA_FIELDS.values())
+
+
+def persona(db, pid):
+    profile_doc = profile(db, pid)
+    prefs = radar.setting(db, 'studio_preferences:' + pid) or {}
+    identity = prefs.get('identity') or {}
+    values = {key: profile_doc.get(key, identity.get(label, '')) for label, key in PERSONA_FIELDS.items()}
+    pillars = values['pillars']
+    if isinstance(pillars, str):
+        pillars = re.split(r'[、，,；;\n]+', pillars)
+    values['pillars'] = list(dict.fromkeys(x.strip() for x in (pillars or []) if isinstance(x, str) and x.strip()))
+    values.update({key: profile_doc.get(key) for key in ('name', 'field', 'audience', 'format', 'keywords', 'constraints')})
+    return {key: value for key, value in values.items() if value}
+
+
 def save_profile(db, request):
     old = profile(db, request.get('id'))
-    allowed = {'id','name','field','audience','format','keywords','creators','materials','constraints'}
-    if set(request)-allowed:
+    if set(request) - PROFILE_FIELDS:
         raise ValueError('创作方向包含未知字段')
-    doc = dict(old, **request)
+    doc = validate_profile(dict(old, **request))
+    db.execute('update research_profiles set document=?,updated_at=? where id=?',(encode(doc),stamp(),doc['id']))
+    db.commit()
+    return doc
+
+
+def validate_profile(doc):
     for key, label, size in [('name','方向名称',40),('field','创作方向',500),('audience','受众',500),
                              ('format','视频形式',200),('constraints','创作限制',2000)]:
         doc[key] = text(doc[key],label,size,key in ('name','field'))
     for key, label, size in [('keywords','搜索词',60),('creators','对标账号名称',100),('materials','可用素材',300)]:
         doc[key] = strings(doc[key],label,20,size)
-    db.execute('update research_profiles set document=?,updated_at=? where id=?',(encode(doc),stamp(),doc['id']))
-    db.commit()
+    for key in set(PERSONA_FIELDS.values()) - {'pillars'}:
+        if key in doc:
+            doc[key] = text(doc[key], key, 2000)
+    if 'pillars' in doc:
+        value = doc['pillars']
+        doc['pillars'] = text(value, '内容支柱', 2000) if isinstance(value, str) else strings(value, '内容支柱', 20, 100)
     return doc
 
 
@@ -524,7 +555,7 @@ def transcribe_reference(db, ident, pid):
 
 
 def material(db, pid, ids):
-    doc = profile(db,pid)
+    doc = dict(profile(db,pid), **persona(db,pid))
     ids = strings(ids,'参考视频',10,100,2)
     sources = []
     total = 0
@@ -663,9 +694,10 @@ def run_comparison(db, ident):
             db.execute("update research_comparisons set status='failed',error=?,updated_at=? where id=?",(message,stamp(),ident));db.commit()
             return message
     try:
+        bundle['profile'] = dict(profile(db,row['profile_id']), **persona(db,row['profile_id']))
         choice = radar.analysis_choice(db)
-        db.execute("update research_comparisons set provider=?,model=?,updated_at=? where id=?",
-                   (*choice,stamp(),ident));db.commit()
+        db.execute("update research_comparisons set provider=?,model=?,material=?,updated_at=? where id=?",
+                   (*choice,encode(bundle),stamp(),ident));db.commit()
         report = radar.model_json(db,COMPARISON_PROMPT+encode(bundle),'comparison.json',choice=choice,timeout=480,
                                   check=lambda result:check_report(result,bundle))
         db.execute("update research_comparisons set status='done',report=?,updated_at=? where id=?",
