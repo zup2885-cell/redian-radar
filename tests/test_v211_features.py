@@ -399,3 +399,93 @@ class V211Features(unittest.TestCase):
                 resp.read()
                 self.assertEqual(resp.status, 200, asset)
                 self.assertEqual(resp.getheader('Cache-Control'), 'no-store', asset)
+
+    def test_reviewer_p0_p1_regressions(self):
+        import subprocess
+        import studio_analytics
+
+        # 1. P0 osascript '--' option termination (mocked notification + real osascript arg probe)
+        with patch.object(self.server.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+            self.assertTrue(self.server._send_macos_notification('-probe'))
+        args = run.call_args.args[0]
+        self.assertEqual(args[-2:], ['--', '-probe'])
+        real_osa = subprocess.run(
+            ['/usr/bin/osascript', '-e', 'on run argv\nreturn item 1 of argv\nend run', '--', '-probe'],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        self.assertEqual(real_osa.returncode, 0)
+        self.assertEqual(real_osa.stdout.strip(), '-probe')
+
+        # 2. P1 background JOB error propagation into /api/studio/grab
+        def fail_work():
+            raise ValueError('背景搜索测试异常')
+
+        with patch.object(self.server.radar, 'single') as single_ctx:
+            single_ctx.return_value.__enter__.return_value = True
+            self.assertTrue(self.server.start_job('失败测试', fail_work, lock=True))
+            import time
+            for _ in range(50):
+                with self.server.JOB_LOCK:
+                    if self.server.JOB['name'] is None:
+                        snap = dict(self.server.JOB)
+                        break
+                time.sleep(0.02)
+        grab = self.api.read(self.db, '/grab', {}, snap)
+        self.assertIn('背景搜索测试异常', grab['error'])
+
+        # 3. P1 own_account homepage rebind cleanup + incomplete public sync guard
+        pid, persona = self.new_persona()
+        self.account.bind(self.db, pid, dict(account_id='mine', name='本人', homepage_url='https://www.douyin.com/user/MS4wLjABOldHost'))
+        with patch.object(self.radar, 'account', return_value=dict(logged_in=True, status='ready')):
+            reader = Mock(return_value=dict(ok=True, complete=True, profile=dict(followers=8800), items=[
+                dict(aweme_id='11', published_epoch=int(self.radar.now().timestamp()) - 300),
+            ]))
+            self.account.sync_public_profile(self.db, pid, reader)
+        self.assertEqual(self.account.binding(self.db, pid)['followers'], 8800)
+        self.account.bind(self.db, pid, dict(account_id='mine', name='本人', homepage_url='https://www.douyin.com/user/MS4wLjABNewHost'))
+        rebound = self.account.binding(self.db, pid)
+        self.assertNotIn('followers', rebound)
+        self.assertNotIn('recent_7d_posts', rebound)
+        with patch.object(self.radar, 'account', return_value=dict(logged_in=True, status='ready')):
+            partial_reader = Mock(return_value=dict(ok=True, complete=False, profile=dict(followers=5200), items=[]))
+            self.account.sync_public_profile(self.db, pid, partial_reader)
+        partial_bound = self.account.binding(self.db, pid)
+        self.assertEqual(partial_bound['followers'], 5200)
+        self.assertNotIn('recent_7d_posts', partial_bound)
+
+        # 4. P1 regenerate_for_profile unit/metric guard ('2 步' != '2 万播放')
+        epoch = int(self.radar.now().timestamp()) - 3600
+        vid = self.save_video(pid, index=9, title='2 步搞定 MacBook 字幕', likes=100, epoch=epoch, duration=90)
+        cid = self.monitor.add_creator(self.db, dict(profile_id=pid, url='https://www.douyin.com/user/MS4wLjABShared'))['id']
+        self.db.execute('insert into monitored_videos(creator_id,video_id,first_seen,published_epoch,state) values(?,?,?,?,?)',
+                        (cid, vid, epoch, epoch, 'done'))
+        # 5. P1 shared video in both legacy & active non-auto IP must respect active non-auto IP
+        self.db.execute('insert or ignore into research_refs(profile_id,video_id,added_at,updated_at) values(?,?,?,?)',
+                        ('legacy', vid, self.workbench.stamp(), self.workbench.stamp()))
+        self.db.commit()
+        self.save_comments(pid, vid)
+        rep = self.comments.generate(self.db, vid, classifier=lambda _: dict(vehicle_context='字幕与模板工具', topics=[
+            dict(question='MacBook上字幕工具与模板资源怎么安装下载', comment_ids=['10001', '10002'], shoot='录屏演示安装与模板使用', opening='2步教你搞定字幕与模板工具')
+        ]))
+        self.assertEqual(len(rep['topics']), 1)
+        self.feed.configure(self.db, pid, dict(field='AI效率工具', audience=persona['目标受众'], keywords=['MacBook'], source_ids=[vid]),
+                            self.api.library(self.db, pid))
+        rec_item = self.api.read(self.db, '/recommendations', {}, {})['items'][0]
+        with self.assertRaisesRegex(ValueError, '没有的数字'):
+            self.feed.regenerate_for_profile(
+                self.db, pid,
+                lambda _: dict(items=[dict(id=rec_item['id'], opening='这条带来 2 万播放', angle='按字幕工具步骤拍')]),
+            )
+
+        # 6. P1 studio_analytics _likelihood does not force 1.0x videos into >=1.5x or <=0.7x
+        even_videos = []
+        for idx in (21, 22, 23):
+            ev_id = self.save_video(pid, index=idx, title=f'普通测试 {idx}', likes=100, epoch=epoch - idx * 60, duration=70)
+            self.db.execute('insert into monitored_videos(creator_id,video_id,first_seen,published_epoch,state) values(?,?,?,?,?)',
+                            (cid, ev_id, epoch - idx * 60, epoch - idx * 60, 'done'))
+            even_videos.append(ev_id)
+        self.db.execute('delete from monitored_videos where creator_id=? and video_id=?', (cid, vid))
+        self.db.commit()
+        an = studio_analytics.build(self.db, pid, self.api.accounts(self.db, pid), self.api.library(self.db, pid), '0')
+        self.assertEqual(an['summary_analytics']['likely_hit']['videos'], [])
+        self.assertEqual(an['summary_analytics']['likely_flop']['videos'], [])

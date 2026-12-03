@@ -170,7 +170,7 @@ def reference(db, row, ref=None, full=False, profile_id='legacy'):
     import latest,car_comments
     if latest.enabled(db) and not is_local:
         doc['latest']=latest.slot(db,row['aweme_id'])
-        report=car_comments.get(db,row['aweme_id'])
+        report=car_comments.get(db,row['aweme_id'],pid=profile_id)
         if report:doc['vehicle_context']=report['vehicle_context']
     doc['benchmark'] = None if is_local else focus.video_benchmark(db,profile_id,row['aweme_id'])
     doc['relevance'] = ({'status':'related','reason':'本地导入拆解','method':'manual'}
@@ -213,7 +213,7 @@ def reference(db, row, ref=None, full=False, profile_id='legacy'):
         doc['collection']=collection.video_status(db,row['aweme_id'])
         import latest,car_comments
         doc['latest']=latest.slot(db,row['aweme_id']) if hasattr(latest,'slot') else None
-        doc['car_comments']=car_comments.get(db,row['aweme_id'])
+        doc['car_comments']=car_comments.get(db,row['aweme_id'],pid=profile_id)
         import monitor
         doc['monitor'] = monitor.video_status(db,profile_id,row['aweme_id'])
         doc['saved_ideas'] = {str(r['suggestion_index']):r['topic_id'] for r in db.execute(

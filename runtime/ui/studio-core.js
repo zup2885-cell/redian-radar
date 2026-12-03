@@ -337,6 +337,10 @@
       api('/api/studio/home'),
       api('/api/studio/ips'),
     ]);
+    if (S.ownAccount && S.ownAccount._profileId !== allRes.profile_id) {
+      S.ownAccount = null;
+      S.accountSnapshots = null;
+    }
     S.all = allRes;
     S.home = homeRes;
     S.ips = ipsRes;
@@ -403,8 +407,9 @@
         if (!g.running) {
           clearInterval(S.grabTimer);
           S.grabTimer = null;
-          if (g.error) {
-            toast(`${label}失败：${g.error}`, 'err');
+          const errMsg = g.error || (String(g.result || '').startsWith('出错：') ? String(g.result).slice(3) : '');
+          if (errMsg) {
+            toast(`${label}失败：${errMsg}`, 'err');
           } else {
             toast(g.result || `${label}完成`, 'ok');
           }
@@ -471,6 +476,10 @@
           await api('/api/studio/ips/current', 'POST', { id: picked });
           closeModal();
           S.research = null;
+          S.ownAccount = null;
+          S.accountSnapshots = null;
+          S.selectedFeedKey = '';
+          S.selectedDay = '';
           S.selectedCreatorId = '';
           S.reportCreatorId = '';
           await loadAll();
@@ -531,6 +540,12 @@
         }
         closeModal();
         S.research = null;
+        if (mode === 'create') {
+          S.ownAccount = null;
+          S.accountSnapshots = null;
+          S.selectedFeedKey = '';
+          S.selectedDay = '';
+        }
         await loadAll();
       } catch (err) {
         toast(err.message, 'err');
@@ -545,6 +560,7 @@
         api('/api/studio/own-account'),
         api('/api/studio/account-snapshots'),
       ]);
+      ownRes._profileId = S.all?.profile_id || '';
       S.ownAccount = ownRes;
       S.accountSnapshots = snapRes;
       const acc = ownRes.account || {};

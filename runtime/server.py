@@ -37,15 +37,16 @@ ASSET_TYPES={'.html':'text/html', '.css':'text/css', '.js':'application/javascri
              '.woff2':'font/woff2', '.ttf':'font/ttf', '.svg':'image/svg+xml',
              '.png':'image/png', '.json':'application/json'}
 PORT=int(os.environ.get('BAOKUAN_PORT','8777'))
-JOB={'name':None,'started':0,'result':''}
+JOB={'name':None,'started':0,'result':'','error':''}
 JOB_LOCK=threading.Lock()
 
 
 def start_job(name,work,lock=True,on_skip=None):
     with JOB_LOCK:
         if JOB['name']:return False
-        JOB.update(name=name,started=time.time(),result='')
+        JOB.update(name=name,started=time.time(),result='',error='')
     def run():
+        err=''
         try:
             if lock:
                 with radar.single('tick') as ok:
@@ -56,9 +57,12 @@ def start_job(name,work,lock=True,on_skip=None):
                             try:on_skip()
                             except Exception:pass
                         result='上一轮还没跑完，请稍后再试'
+                        err=result
             else:result=work() or '完成'  # tick 自己持锁
-        except Exception as error:result='出错：'+str(error)[:200]
-        with JOB_LOCK:JOB.update(result=result,name=None)
+        except Exception as error:
+            err=str(error)[:200]
+            result='出错：'+err
+        with JOB_LOCK:JOB.update(result=result,error=err,name=None)
     threading.Thread(target=run,daemon=True).start()
     return True
 
@@ -66,7 +70,7 @@ def start_job(name,work,lock=True,on_skip=None):
 def _send_macos_notification(text):
     result = subprocess.run(['/usr/bin/osascript', '-e',
         'on run argv\ndisplay notification (item 1 of argv) with title "爆款雷达 · 今日提醒"\nend run',
-        text], timeout=5, check=False)
+        '--', text], timeout=5, check=False)
     return result.returncode == 0
 
 
@@ -376,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
             days=[r[0] for r in db.execute("select day from videos where status not in ('candidate','irrelevant') and day>'' union select day from keywords order by day desc limit 30")]
             logs=[dict(r) for r in db.execute('select * from log order by rowid desc limit 12')]
             counts={r[0]:r[1] for r in db.execute('select status,count(*) from videos where day=? group by 1',(day,))}
-            with JOB_LOCK:job={'name':JOB['name'],'result':JOB['result']}
+            with JOB_LOCK:job={'name':JOB['name'],'result':JOB['result'],'error':JOB.get('error','')}
             today_count=db.execute("select count(*) from videos where day=? and status not in ('candidate','irrelevant')",(radar.today(),)).fetchone()[0]
             return self.send({'today':radar.today(),'day':day,'days':days,'account':radar.account(db),'settings':radar.settings(db),
                               'youtube_key_configured':bool(radar.platforms.youtube_key()),
@@ -586,10 +590,7 @@ class Handler(BaseHTTPRequestHandler):
                 workbench.track_read_guard(db)
                 def search_work():
                     with closing(radar.connect()) as connection:
-                        try:
-                            return track_hot.search_videos(connection,pid,query)
-                        except ValueError as exc:
-                            return str(exc)
+                        return track_hot.search_videos(connection,pid,query)
                 track = track_hot.track_name(db,pid)
                 name = '搜索抖音赛道视频' if track_hot.is_auto_profile(db,pid) else f'搜索抖音 · {track}'
                 accepted=start_job(name,search_work)
@@ -731,13 +732,15 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('当前只跟踪博主的最新一条视频，请在爆款参考中添加或检查博主。')
         if action=='latest-topic':return self.send(latest.save_topic(db,data.get('profile_id'),data.get('id'),data.get('index')))
         if action=='car-comments':
-            workbench.get_ref(db,data.get('id'),data.get('profile_id'))
+            pid=data.get('profile_id')
+            workbench.get_ref(db,data.get('id'),pid)
             def summarize():
                 with closing(radar.connect()) as connection:
-                    report=car_comments.generate(connection,data['id'])
-                    return '已整理 '+str(len(report['topics']))+' 个汽车问题。'
-            accepted=start_job('整理汽车评论问题',summarize)
-            return self.send({'ok':accepted,'name':'整理汽车评论问题'},202 if accepted else 409)
+                    report=car_comments.generate(connection,data['id'],pid=pid)
+                    unit=' 个汽车问题。' if track_hot.is_auto_profile(connection,pid) else ' 个观众评论问题。'
+                    return '已整理 '+str(len(report['topics']))+unit
+            accepted=start_job('整理观众评论问题',summarize)
+            return self.send({'ok':accepted,'name':'整理观众评论问题'},202 if accepted else 409)
         if action=='profile':return self.send(workbench.save_profile(db,data))
         if action=='qovia-keys':
             import qovia

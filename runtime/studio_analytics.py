@@ -245,7 +245,7 @@ def _account(db, account, items, selected):
 def _likelihood(items, high):
     ranked = sorted((v for v in items if v['ratio'] is not None), key=_performance, reverse=high)
     hits = [v for v in ranked if v['ratio'] >= 1.5] if high else [v for v in ranked if v['ratio'] <= 0.7]
-    picked = (hits or ranked[:math.ceil(len(ranked)/4)])[:8]
+    picked = hits[:8]
     details = [v['title_details'] for v in picked]
     categories = Counter(v['category'] for v in picked)
     durations = Counter(v['duration_bucket'] for v in picked if v['dur'] is not None)

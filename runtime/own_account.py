@@ -44,7 +44,13 @@ def bind(db, pid, body):
                   mode='官方 Excel 导入', track=track)
     if 'homepage_url' in body:
         url = workbench.text(body['homepage_url'], '主页链接', 4000)
-        result['homepage_url'] = monitor.normalize_creator_url(url) if url else ''
+        normalized = monitor.normalize_creator_url(url) if url else ''
+        if normalized != old.get('homepage_url', ''):
+            for stale_key in ('followers', 'recent_7d_posts', 'public_synced_at'):
+                result.pop(stale_key, None)
+            db.execute("delete from studio_account_snapshots where profile_id=? and source='抖音公开主页'", (pid,))
+            db.commit()
+        result['homepage_url'] = normalized
     radar.put(db, 'own_account:' + pid, result)
     return result
 
@@ -71,17 +77,23 @@ def sync_public_profile(db, pid, reader=None):
         profile = {}
     followers = profile.get('followers')
     known_followers = type(followers) is int and 0 <= followers <= 9007199254740991
+    items_complete = result.get('complete') is not False and isinstance(result.get('items'), list)
+    if not known_followers and not items_complete:
+        raise ValueError('公开主页尚未读取完整，请稍后重试')
     recent = set()
-    for item in result.get('items') or []:
-        if not isinstance(item, dict):
-            continue
-        epoch = parse_epoch(item.get('published_epoch') or item.get('published_at'))
-        if epoch is not None and now - 7 * 86400 <= epoch <= now and item.get('aweme_id'):
-            recent.add(str(item['aweme_id']))
+    if items_complete:
+        for item in result.get('items') or []:
+            if not isinstance(item, dict):
+                continue
+            epoch = parse_epoch(item.get('published_epoch') or item.get('published_at'))
+            if epoch is not None and now - 7 * 86400 <= epoch <= now and item.get('aweme_id'):
+                recent.add(str(item['aweme_id']))
     current = binding(db, pid)
     if current.get('homepage_url') != account['homepage_url'] or current.get('account_id') != account['account_id']:
         raise ValueError('同步期间绑定已改变，请重新同步')
-    current.update(recent_7d_posts=len(recent), public_synced_at=workbench.stamp())
+    current.update(public_synced_at=workbench.stamp())
+    if items_complete:
+        current['recent_7d_posts'] = len(recent)
     if known_followers:
         current['followers'] = followers
         db.execute('''insert into studio_account_snapshots values(?,?,?,?,?)
@@ -90,7 +102,8 @@ def sync_public_profile(db, pid, reader=None):
     radar.put(db, 'own_account:' + pid, current)
     radar.account_ready(db, '已同步本人公开主页')
     fans_label = f'粉丝 {followers}，' if known_followers else ''
-    return f'已同步公开主页，{fans_label}读到近 7 天作品 {len(recent)} 条。'
+    posts_label = f'读到近 7 天作品 {len(recent)} 条。' if items_complete else '作品列表未读完整，发片数未更新。'
+    return f'已同步公开主页，{fans_label}{posts_label}'
 
 
 def save_avatar(db, pid, account_id, raw):

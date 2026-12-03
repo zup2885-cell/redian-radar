@@ -11,8 +11,9 @@
     const home = S.home || {};
     const persona = getPersona();
     const m = all.monitor || {};
-    const own = S.ownAccount?.account || m.account || {};
-    const ownMetrics = S.ownAccount?.metrics || m || {};
+    const ownCache = S.ownAccount && S.ownAccount._profileId === all.profile_id ? S.ownAccount : null;
+    const own = ownCache?.account || m.account || {};
+    const ownMetrics = ownCache?.metrics || m || {};
     const name = persona['IP名称'] || all.ip?.name || '默认 IP';
     const oneLiner = persona['一句话定位'] || '点击右上切换或编辑 15 项完整人设';
     const isAuto = persona.is_auto_track !== false;
@@ -289,7 +290,7 @@
     const { S, esc, fmtNum } = window.App;
     const all = S.all || {};
     const rf = all.recommendation_feed || {};
-    const items = Array.isArray(rf.items) && rf.items.length ? rf.items : (Array.isArray(all.topics) ? all.topics : []);
+    const items = Array.isArray(rf.items) ? rf.items : [];
 
     const barHtml = `
       <div class="banner" style="margin-bottom:12px">

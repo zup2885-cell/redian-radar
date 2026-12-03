@@ -313,8 +313,9 @@ def read(db, route, query, job):
                  for r in db.execute('select * from studio_done where profile_id=? order by created_at desc', (pid,))]
         return dict(ok=True, done_topics=items, count=len(items))
     if route == '/grab':
+        err = job.get('error') or (job['result'][3:] if str(job.get('result') or '').startswith('出错：') else '')
         return dict(ok=True, running=bool(job.get('name')), name=job.get('name'), result=job.get('result'),
-                    last_at=(db.execute('select max(checked_at) from latest_creator_slots').fetchone()[0] or ''), error='')
+                    last_at=(db.execute('select max(checked_at) from latest_creator_slots').fetchone()[0] or ''), error=err)
     if route == '/accounts':
         return dict(ok=True, accounts=accounts(db, pid))
     if route == '/hot':

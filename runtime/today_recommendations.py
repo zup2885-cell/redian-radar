@@ -190,10 +190,16 @@ def regenerate_for_profile(db, pid, model=None):
         if ident not in by_id or ident in rewritten:
             raise ValueError('生成结果没有对应到唯一的来源条目')
         opening, angle = item['opening'].strip(), item['angle'].strip()
-        numbers = lambda text: set(re.findall(r'\d+(?:\.\d+)?', text))
-        if not opening or not angle or numbers(opening+' '+angle) - numbers(workbench.encode({
-                k: v for k, v in by_id[ident].items() if k != 'id' and k != 'verified_quotes'
-            }) + ' '.join(q['text'] for q in by_id[ident]['verified_quotes'] or [])):
+        bare_nums = lambda text: set(re.findall(r'\d+(?:\.\d+)?', text))
+        unit_nums = lambda text: {re.sub(r'\s+', '', m) for m in re.findall(r'\d+(?:\.\d+)?\s*(?:[万亿千百十%％]|倍|次|条|个|步|天|小时|分钟|秒|元|块|播放|赞|点赞|评论|收藏|转发|粉丝|完播)', text)}
+        source_text = ' '.join(
+            [str(by_id[ident].get(k) or '') for k in ('title', 'source_title', 'opening', 'angle')]
+            + [str(q.get('text') or '') for q in (by_id[ident].get('verified_quotes') or [])]
+        )
+        combined = opening + ' ' + angle
+        if (not opening or not angle
+                or bare_nums(combined) - bare_nums(source_text)
+                or unit_nums(combined) - unit_nums(source_text)):
             raise ValueError('生成结果为空或含资料中没有的数字')
         rewritten[ident] = dict(opening=opening, angle=angle)
     if rewritten.keys() != by_id.keys():
