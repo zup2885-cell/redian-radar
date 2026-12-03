@@ -2,13 +2,20 @@
 import base64
 from datetime import date, timedelta
 import hashlib
-import json
-from pathlib import Path
+from io import BytesIO
+import posixpath
 import re
-import subprocess
+import time
+import xml.etree.ElementTree as ET
+import zipfile
 
 import radar
 import workbench
+import monitor
+
+HEADERS = ['日期', '总粉丝量', '粉丝净增', '吸粉量', '脱粉量', '回访粉丝量']
+EXPORT_ERROR = '请选择数据中心「粉丝数据」导出的 Excel，作品数据表不适用'
+CELL_NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 
 
 def init_schema(db):
@@ -35,8 +42,55 @@ def bind(db, pid, body):
     track = workbench.text(body.get('track', old.get('track', '')), '计划赛道', 100)
     result = dict(old, account_id=ident, name=name, bound_at=old.get('bound_at') or workbench.stamp(),
                   mode='官方 Excel 导入', track=track)
+    if 'homepage_url' in body:
+        url = workbench.text(body['homepage_url'], '主页链接', 4000)
+        result['homepage_url'] = monitor.normalize_creator_url(url) if url else ''
     radar.put(db, 'own_account:' + pid, result)
     return result
+
+
+def sync_public_profile(db, pid, reader=None):
+    from latest import parse_epoch
+
+    account = binding(db, pid)
+    if not account.get('homepage_url'):
+        raise ValueError('请先绑定本人抖音主页链接')
+    workbench.track_read_guard(db)
+    now = time.time()
+    radar.set_account(db, last_search_at=now, last_read_kind='own_account')
+    result = (reader or radar.dy)('creator', account['homepage_url'], 1, int(now - 30 * 86400), timeout=150)
+    if not isinstance(result, dict) or not result.get('ok'):
+        error = (result.get('error') or {}) if isinstance(result, dict) else {}
+        code = error.get('code', 'UPSTREAM_BROKEN')
+        message = monitor.ERRORS.get(code, monitor.ERRORS['UPSTREAM_BROKEN'])
+        if code in ('NEED_LOGIN', 'PLATFORM_BLOCKED', 'RATE_LIMITED'):
+            radar.set_account(db, status=code, blocked_at=now, message=message)
+        raise ValueError(message)
+    profile = result.get('profile')
+    if not isinstance(profile, dict):
+        profile = {}
+    followers = profile.get('followers')
+    known_followers = type(followers) is int and 0 <= followers <= 9007199254740991
+    recent = set()
+    for item in result.get('items') or []:
+        if not isinstance(item, dict):
+            continue
+        epoch = parse_epoch(item.get('published_epoch') or item.get('published_at'))
+        if epoch is not None and now - 7 * 86400 <= epoch <= now and item.get('aweme_id'):
+            recent.add(str(item['aweme_id']))
+    current = binding(db, pid)
+    if current.get('homepage_url') != account['homepage_url'] or current.get('account_id') != account['account_id']:
+        raise ValueError('同步期间绑定已改变，请重新同步')
+    current.update(recent_7d_posts=len(recent), public_synced_at=workbench.stamp())
+    if known_followers:
+        current['followers'] = followers
+        db.execute('''insert into studio_account_snapshots values(?,?,?,?,?)
+            on conflict(profile_id,day) do update set fans=excluded.fans,source=excluded.source,updated_at=excluded.updated_at''',
+            (pid, radar.today(), followers, '抖音公开主页', workbench.stamp()))
+    radar.put(db, 'own_account:' + pid, current)
+    radar.account_ready(db, '已同步本人公开主页')
+    fans_label = f'粉丝 {followers}，' if known_followers else ''
+    return f'已同步公开主页，{fans_label}读到近 7 天作品 {len(recent)} 条。'
 
 
 def save_avatar(db, pid, account_id, raw):
@@ -83,6 +137,50 @@ def validate(rows, today=None):
     return result
 
 
+def _first_sheet(archive):
+    workbook = 'xl/workbook.xml'
+    relationships = 'xl/_rels/workbook.xml.rels'
+    if workbook in archive.namelist() and relationships in archive.namelist():
+        first = ET.fromstring(archive.read(workbook)).find(f'{CELL_NS}sheets/{CELL_NS}sheet')
+        if first is not None:
+            ident = first.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
+            for rel in ET.fromstring(archive.read(relationships)):
+                if rel.get('Id') == ident and rel.get('TargetMode') != 'External':
+                    path = rel.attrib['Target']
+                    return posixpath.normpath(path.lstrip('/') if path.startswith('/') else f'xl/{path}')
+            raise ValueError(EXPORT_ERROR)
+    return 'xl/worksheets/sheet1.xml'
+
+
+def _sheet_rows(archive):
+    def cell_text(node):
+        return ''.join(t.text or '' for t in node.iter(CELL_NS + 't'))
+
+    shared = []
+    if 'xl/sharedStrings.xml' in archive.namelist():
+        root = ET.fromstring(archive.read('xl/sharedStrings.xml'))
+        shared = [cell_text(node) for node in root.findall(CELL_NS + 'si')]
+    sheet = ET.fromstring(archive.read(_first_sheet(archive)))
+    for row in sheet.iter(CELL_NS + 'row'):
+        cells = {}
+        for cell in row.findall(CELL_NS + 'c'):
+            address = re.fullmatch(r'([A-Z]+)[1-9][0-9]*', cell.get('r', ''))
+            if not address:
+                raise ValueError(EXPORT_ERROR)
+            kind = cell.get('t', 'n')
+            value = cell.findtext(CELL_NS + 'v', '')
+            if kind == 'inlineStr':
+                value = cell_text(cell)
+            elif kind == 's':
+                if not value.strip().isdecimal():
+                    raise ValueError(EXPORT_ERROR)
+                value = shared[int(value)]
+            if value:
+                cells[address[1]] = (kind, value)
+        if cells:
+            yield cells
+
+
 def parse(body):
     encoded = body.get('file_base64')
     if not isinstance(encoded, str) or len(encoded) > 160000:
@@ -93,19 +191,37 @@ def parse(body):
         raise ValueError('文件内容不正确') from None
     if not raw or len(raw) > 120000:
         raise ValueError('Excel 文件为空或超过 120 KB')
-    python = Path.home() / 'Library/Application Support/TzFilmDouyin/venv/bin/python'
-    if not python.is_file():
-        raise ValueError('本机缺少已安装的 TzFilm Excel 读取环境')
     try:
-        result = subprocess.run([str(python), '-B', str(Path(__file__).with_name('account_import_worker.py'))],
-                                input=raw, capture_output=True, timeout=20)
-        parsed = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        with zipfile.ZipFile(BytesIO(raw)) as archive:
+            if sum(entry.file_size for entry in archive.infolist()) > 5_000_000:
+                raise ValueError('Excel 解压后不能超过 5 MB')
+            sheets = iter(_sheet_rows(archive))
+            columns = 'ABCDEF'
+            header = next(sheets, {})
+            if set(header) != set(columns) or [header[c][1] for c in columns] != HEADERS:
+                raise ValueError(EXPORT_ERROR)
+            rows = []
+            for cells in sheets:
+                if len(rows) == 366 or set(cells) != set(columns):
+                    raise ValueError(EXPORT_ERROR)
+                kind, day = cells['A']
+                day = day.strip()
+                try:
+                    if kind == 'n':
+                        day = (date(1899, 12, 30) + timedelta(days=round(float(day)))).isoformat()
+                    elif kind == 'd':
+                        day = day.split('T', 1)[0]
+                    counts = [int(float(cells[c][1])) for c in columns[1:] if cells[c][0] not in ('b', 'e')]
+                except (ValueError, OverflowError):
+                    raise ValueError('表格日期或粉丝指标不正确') from None
+                if len(counts) != 5:
+                    raise ValueError(EXPORT_ERROR)
+                rows.append(dict(zip(('day', 'fans', 'net', 'gained', 'lost', 'returning'), [day, *counts])))
+            if not rows:
+                raise ValueError(EXPORT_ERROR)
+    except (OSError, zipfile.BadZipFile, ET.ParseError, IndexError, KeyError, OverflowError, RuntimeError):
         raise ValueError('Excel 读取失败，请重新导出粉丝数据') from None
-    if not parsed.get('ok'):
-        raise ValueError(parsed.get('error') or 'Excel 读取失败')
-    rows = validate(parsed['rows'])
-    return raw, rows
+    return raw, validate(rows)
 
 
 def import_export(db, pid, body, preview=False):

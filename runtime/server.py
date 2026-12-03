@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, unquote
 
 sys.dont_write_bytecode=True
 
@@ -27,8 +28,14 @@ import creator_feed
 import track_hot
 import video_breakdown
 import video_tools
+import own_account
+import today_recommendations
 
 UI=Path(__file__).resolve().parent/'ui'
+VERSION='2.11.0'
+ASSET_TYPES={'.html':'text/html', '.css':'text/css', '.js':'application/javascript',
+             '.woff2':'font/woff2', '.ttf':'font/ttf', '.svg':'image/svg+xml',
+             '.png':'image/png', '.json':'application/json'}
 PORT=int(os.environ.get('BAOKUAN_PORT','8777'))
 JOB={'name':None,'started':0,'result':''}
 JOB_LOCK=threading.Lock()
@@ -56,12 +63,44 @@ def start_job(name,work,lock=True,on_skip=None):
     return True
 
 
+def _send_macos_notification(text):
+    result = subprocess.run(['/usr/bin/osascript', '-e',
+        'on run argv\ndisplay notification (item 1 of argv) with title "爆款雷达 · 今日提醒"\nend run',
+        text], timeout=5, check=False)
+    return result.returncode == 0
+
+
+def check_due_notifications(db, now_dt=None, notifier=None):
+    moment = now_dt or radar.now()
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(radar.CST)
+    day, clock = moment.strftime('%Y-%m-%d'), moment.strftime('%H:%M')
+    key = 'notified_notes:' + day
+    sent = set(radar.setting(db, key) or [])
+    count = 0
+    for note in db.execute('''select id,text from studio_notes where day=? and remind=1 and done=0
+                             and coalesce(nullif(publish_time,''),'09:00')<=? order by id''', (day, clock)):
+        if note['id'] in sent:
+            continue
+        try:
+            if (notifier or _send_macos_notification)(note['text']) is False:
+                continue
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        sent.add(note['id'])
+        radar.put(db, key, sorted(sent))
+        count += 1
+    return count
+
+
 def collection_worker():
     turn=0
     # A small durable worker; the existing launchd task also resumes this queue when the window is closed.
     while True:
         try:
             with closing(radar.connect()) as db:
+                if os.environ.get('BAOKUAN_DISABLE_NOTIFICATIONS') != '1':
+                    check_due_notifications(db)
                 video_tools.queue_all(db)
                 if video_tools.pending(db):
                     def pipeline_work():
@@ -79,7 +118,7 @@ def collection_worker():
                     if ready:
                         def summarize_comments():
                             with closing(radar.connect()) as connection:return car_comments.run_next(connection)
-                        start_job('整理汽车评论问题',summarize_comments)
+                        start_job('整理观众评论问题',summarize_comments)
                     elif latest.due_creator(db):
                         def refresh_latest():
                             with closing(radar.connect()) as connection:return latest.refresh_due(connection)
@@ -259,32 +298,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url=urlsplit(self.path);q={k:v[0] for k,v in parse_qs(url.query).items()}
-        assets={'/':('studio.html','text/html'),'/index.html':('studio.html','text/html'),
-                '/studio.html':('studio.html','text/html'),
-                '/legacy':('workbench.html','text/html'),'/workbench.html':('workbench.html','text/html'),'/workbench.css':('workbench.css','text/css'),
-                '/workbench.js':('workbench.js','application/javascript'),
-                '/reference-pixel.ttf':('reference-pixel.ttf','font/ttf'),
-                '/reference-pages.js':('reference-pages.js','application/javascript'),
-                '/reference-studio.css':('reference-studio.css','text/css'),
-                '/reference-research.css':('reference-research.css','text/css'),
-                '/reference-report.css':('reference-report.css','text/css'),
-                '/reference-adapter.css':('reference-adapter.css','text/css'),
-                '/normal-studio.css':('normal-studio.css','text/css'),
-
-                '/fusion-pixel-12-zh.woff2':('fusion-pixel-12-zh.woff2','font/woff2')}
-        if url.path in assets:
-            name,kind=assets[url.path]
-            try:data=(UI/name).read_bytes()
-            except OSError:
-                return self.send('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>请重新打开爆款雷达</title><body style="font:18px/1.8 system-ui;max-width:650px;margin:15vh auto;padding:24px"><h1>页面文件暂时无法读取</h1><p>请确认“爆款雷达.app”还在桌面，再关闭并重新打开 App。</p><p>如果 App 在废纸篓里，请先放回桌面。你的资料仍保存在本机。</p></body></html>'.encode(),503,'text/html; charset=utf-8')
-            return self.send(data,kind=kind if kind.startswith('font/') else kind+'; charset=utf-8')
+        aliases = {'/': 'studio.html', '/index.html': 'studio.html',
+                   '/legacy': 'workbench.html', '/workbench.html': 'workbench.html'}
+        if not url.path.startswith('/api/'):
+            root = UI.resolve()
+            rel = aliases.get(url.path, unquote(url.path).lstrip('/'))
+            try:
+                target = (root / rel).resolve()
+                kind = ASSET_TYPES.get(target.suffix.lower())
+                if kind and root in target.parents and target.is_file():
+                    if target.suffix.lower() in ('.html', '.css', '.js', '.json'):
+                        kind += '; charset=utf-8'
+                    return self.send(target.read_bytes(), kind=kind)
+            except (OSError, RuntimeError, ValueError):
+                pass
+            if url.path in aliases:
+                return self.send('<h1>页面文件暂时无法读取，请重新打开爆款雷达</h1>'.encode(),
+                                 503, 'text/html; charset=utf-8')
+            return self.send({'error':'找不到这个地址'},404)
         try:
             with closing(radar.connect()) as db:return self.get_api(db,url,q)
         except ValueError as error:return self.send({'error':str(error)},400)
         except Exception:return self.send({'error':'读取本地数据失败，请检查后台日志'},500)
 
     def get_api(self,db,url,q):
-        if url.path=='/api/health':return self.send({'ok':True,'app':'baokuan-radar','version':'2.10.13','ui_ready':(UI/'studio.html').is_file()})
+        if url.path=='/api/health':return self.send({'ok':True,'app':'baokuan-radar','version':VERSION,'ui_ready':(UI/'studio.html').is_file()})
         if url.path.startswith('/api/studio/'):
             with JOB_LOCK:job=dict(JOB)
             return self.send(studio_api.read(db,url.path[len('/api/studio'):],q,job))
@@ -396,13 +434,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({'items':sorted(tags.items(),key=lambda kv:-kv[1])})
         self.send({'error':'找不到这个地址'},404)
 
+    def do_PATCH(self):
+        return self.do_POST()
+
+    def do_DELETE(self):
+        return self.do_POST()
+
     def do_POST(self):
         if self.headers.get('Origin') not in (None,f'http://127.0.0.1:{PORT}',f'http://localhost:{PORT}'):return self.send({'error':'不允许从其他网站操作本机工具'},403)
         parsed=urlsplit(self.path)
-        if parsed.path=='/api/studio/breakdown/upload-media':
+        if self.command == 'POST' and parsed.path=='/api/studio/breakdown/upload-media':
             return self.handle_media_upload(parsed)
         try:data=self.body()
         except ValueError as error:return self.send({'error':str(error)},400)
+        if self.command != 'POST':
+            if not parsed.path.startswith('/api/studio/'):
+                return self.send({'error':'找不到这个地址'},404)
+            data['_method'] = self.command
         try:
             with closing(radar.connect()) as db:return self.post_api(db,parsed.path,data)
         except ValueError as error:return self.send({'error':str(error)},400)
@@ -519,11 +567,21 @@ class Handler(BaseHTTPRequestHandler):
                         return video_tools.run_next(connection,interactive=True,video_id=vid,profile_id=pid)
                 accepted=start_job('读取指定视频（本人完成登录或验证）',crawl_work)
                 return self.send({'ok':accepted,'running':accepted},202 if accepted else 409)
+            if route in ('/recommendations/regenerate', '/own-account/sync-public') and method == 'POST':
+                name, operation = {
+                    '/recommendations/regenerate': ('按当前人设重生成推荐拍法', today_recommendations.regenerate_for_profile),
+                    '/own-account/sync-public': ('同步本人公开主页数据', own_account.sync_public_profile),
+                }[route]
+                def profile_work():
+                    with closing(radar.connect()) as connection:
+                        return operation(connection, pid)
+                accepted = start_job(name, profile_work)
+                return self.send(dict(ok=accepted, running=accepted, name=name), 202 if accepted else 409)
             if route=='/track-hot/refresh':
                 return self.send(dict(ok=True,**track_hot.refresh_events(db,pid)))
             if route=='/track-hot/videos/search':
                 query=workbench.text(data.get('query'),'搜索词',60,True)
-                if any(bad.lower() in query.lower() for bad in track_hot.NON_AUTO_EXCLUSIONS):
+                if track_hot.is_auto_profile(db,pid) and any(bad.lower() in query.lower() for bad in track_hot.NON_AUTO_EXCLUSIONS):
                     raise ValueError('汽车赛道请搜索车企、车型或用车相关词。')
                 workbench.track_read_guard(db)
                 def search_work():
@@ -532,9 +590,11 @@ class Handler(BaseHTTPRequestHandler):
                             return track_hot.search_videos(connection,pid,query)
                         except ValueError as exc:
                             return str(exc)
-                accepted=start_job('搜索抖音赛道视频',search_work)
-                return self.send({'ok':accepted,'running':accepted,'name':'搜索抖音赛道视频',
-                                  'message':'正在搜索抖音近 7 天汽车视频样本，完成后会自动刷新…' if accepted else '正在处理其他任务，请稍后再试'},
+                track = track_hot.track_name(db,pid)
+                name = '搜索抖音赛道视频' if track_hot.is_auto_profile(db,pid) else f'搜索抖音 · {track}'
+                accepted=start_job(name,search_work)
+                return self.send({'ok':accepted,'running':accepted,'name':name,
+                                  'message':f'正在搜索抖音近 7 天「{track}」视频样本，完成后会自动刷新…' if accepted else '正在处理其他任务，请稍后再试'},
                                  202 if accepted else 409)
             if route=='/grab':
                 if data.get('kind')=='hot':
@@ -542,8 +602,9 @@ class Handler(BaseHTTPRequestHandler):
                         with closing(radar.connect()) as connection:
                             res=track_hot.refresh_events(connection,pid)
                             return (res.get('event_run') or {}).get('message') or '热点已刷新'
-                    accepted=start_job('刷新车圈热点',hot_work)
-                    return self.send({'ok':accepted,'running':accepted,'name':'刷新车圈热点'},202 if accepted else 409)
+                    name = f'刷新{track_hot.track_name(db,pid)}热点'
+                    accepted=start_job(name,hot_work)
+                    return self.send({'ok':accepted,'running':accepted,'name':name},202 if accepted else 409)
                 def refresh():
                     messages=[]
                     with closing(radar.connect()) as connection:
@@ -577,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({
                     'ok':accepted,'running':accepted,'video_id':vid,'name':'按当前方向拆解视频',
                     'error':'' if accepted else '后台正在处理其他任务，请稍后再试。',
-                    'message':'正在按当前汽车三方向拆解视频并核验原句…' if accepted else '后台正在处理其他任务，请稍后再试。',
+                    'message':f'正在按「{track_hot.track_name(db,pid)}」方向拆解视频并核验原句…' if accepted else '后台正在处理其他任务，请稍后再试。',
                 },202 if accepted else 409)
             if route=='/breakdown/fetch-public':
                 vid=workbench.text(data.get('video_id'),'视频编号',80,True)

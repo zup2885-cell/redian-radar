@@ -56,7 +56,13 @@ def init_schema(db):
         creator_id text primary key, mime text not null, image blob not null,
         observed_at text not null);
     ''')
-    db.commit()
+    with db:
+        db.execute('begin immediate')
+        columns = {row[1] for row in db.execute('pragma table_info(monitored_creators)')}
+        if 'followers' not in columns:
+            db.execute('alter table monitored_creators add column followers integer')
+        if 'signature' not in columns:
+            db.execute("alter table monitored_creators add column signature text not null default ''")
 
 
 def normalize_creator_url(value):
@@ -99,8 +105,35 @@ def creator(db,ident,pid):
     return dict(row)
 
 
+def delete_creator(db, ident, pid):
+    with db:
+        deleted = db.execute('delete from monitored_creators where id=? and profile_id=?', (ident, pid))
+        if not deleted.rowcount:
+            raise ValueError('找不到这个博主。')
+        for table in ('monitored_portraits', 'latest_creator_slots', 'monitored_videos'):
+            db.execute(f'delete from {table} where creator_id=?', (ident,))
+
+
+def update_public_profile(db, ident, profile):
+    if not isinstance(profile, dict):
+        return
+    followers = profile.get('followers')
+    if type(followers) is int and 0 <= followers <= 9007199254740991:
+        db.execute('update monitored_creators set followers=? where id=?', (followers, ident))
+    signature = profile.get('signature')
+    if isinstance(signature, str):
+        db.execute('update monitored_creators set signature=? where id=?', (signature.strip()[:300], ident))
+
+
 def creators(db,pid):
     workbench.profile(db,pid)
+    missing = db.execute('''select c.id,max(v.followers) from monitored_creators c
+        join monitored_videos m on m.creator_id=c.id join videos v on v.aweme_id=m.video_id
+        where c.profile_id=? and c.followers is null and v.followers>0 and typeof(v.followers)='integer' group by c.id''', (pid,)).fetchall()
+    if missing:
+        with db:
+            db.executemany('update monitored_creators set followers=? where id=? and followers is null',
+                           [(fans, ident) for ident, fans in missing])
     rows=db.execute('select * from monitored_creators where profile_id=? order by added_epoch desc',(pid,)).fetchall()
     import focus
     return [dict(r,avatar_at=(db.execute('select observed_at from monitored_portraits where creator_id=?',(r['id'],)).fetchone() or [''])[0],
@@ -153,12 +186,13 @@ def avatar(db,pid,ident):
     return db.execute('select mime,image from monitored_portraits where creator_id=?',(ident,)).fetchone()
 
 
-def set_enabled(db,ident,pid,enabled):
+def set_enabled(db,ident,pid,enabled,commit=True):
     current=creator(db,ident,pid)
     if type(enabled) is not bool:raise ValueError('跟踪状态不正确。')
     if enabled and not current['enabled'] and db.execute('select count(*) from monitored_creators where profile_id=? and enabled=1',(pid,)).fetchone()[0]>=20:
         raise ValueError('同时最多跟踪 20 个博主，请先暂停一个账号。')
-    db.execute('update monitored_creators set enabled=? where id=?',(int(enabled),ident));db.commit()
+    db.execute('update monitored_creators set enabled=? where id=?',(int(enabled),ident))
+    if commit:db.commit()
     return creator(db,ident,pid)
 
 
@@ -197,17 +231,18 @@ def scan_creator(db,ident,pid,reader=None,at=None):
         return message
     raw=response.get('items')
     if not isinstance(raw,list):raise ValueError('博主作品返回格式不正确。')
+    profile=response.get('profile') if isinstance(response.get('profile'),dict) else {}
     import latest
     if latest.enabled(db):
         canonical=normalize_creator_url(response.get('resolved_url') or row['url'])
         uid=canonical.rsplit('/',1)[-1]
         items=latest.select_videos(raw,uid,started)
         if not items:
+            update_public_profile(db, ident, profile)
             message='没有读到可核对发布时间的视频；图文和生活照不会导入。'
             db.execute('update monitored_creators set last_error=? where id=?',(message,ident));db.commit()
             return message
-        saved=latest.accept_many(db,ident,items,'抖音博主主页',started)
-        profile=response.get('profile') or {}
+        saved=latest.accept_many(db,ident,items,'抖音博主主页',started,profile=profile)
         if isinstance(profile,dict) and profile.get('avatar_url'):save_avatar(db,ident,profile['avatar_url'])
         radar.account_ready(db,'已检查对标博主更新。')
         return f"已检查这位博主，本次读到 {saved['total']} 条作品，新增 {saved['added']} 条，连续记录已保留。"
@@ -218,7 +253,7 @@ def scan_creator(db,ident,pid,reader=None,at=None):
         db.execute('update monitored_creators set last_error=? where id=?',(message,ident));db.commit()
         return message
     workbench.save_public_items(db,pid,raw,'关注博主')
-    profile=response.get('profile') if isinstance(response.get('profile'),dict) else {}
+    update_public_profile(db, ident, profile)
     avatar_url=profile.get('avatar_url') if isinstance(profile.get('avatar_url'),str) else ''
     if avatar_url:save_avatar(db,ident,avatar_url)
     new_count=0

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -73,6 +74,17 @@ MESSAGES={
     'NEED_SETUP':'抖音读取环境缺少 Python 或可用浏览器，请检查原运行环境和 Google Chrome 是否仍在。',
 }
 PUBLIC_PAUSE_CODES=('RATE_LIMITED','PLATFORM_BLOCKED')
+
+
+def find_ffmpeg():
+    found = shutil.which('ffmpeg')
+    if found:
+        return found
+    for path in (Path.home()/'.local/bin/ffmpeg', Path('/opt/homebrew/bin/ffmpeg'),
+                 Path('/usr/local/bin/ffmpeg'), Path('/usr/bin/ffmpeg')):
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
 
 
 def now():return datetime.now(CST)
@@ -377,8 +389,11 @@ def validate_result(doc,schema):
         if 'enum' in spec and value not in spec['enum']:raise ValueError('模型返回了无效选项')
         if 'const' in spec and value!=spec['const']:raise ValueError('模型返回了无效固定值')
         if kind=='integer' and value<spec.get('minimum',value):raise ValueError('模型返回的数字太小')
-        if kind=='string' and (len(value)<spec.get('minLength',0) or (spec.get('minLength',0)>0 and not value.strip())):
-            raise ValueError('模型返回了空白内容')
+        if kind=='string':
+            if len(value)<spec.get('minLength',0) or (spec.get('minLength',0)>0 and not value.strip()):
+                raise ValueError('模型返回了空白内容')
+            if len(value)>spec.get('maxLength',len(value)):
+                raise ValueError('模型返回的内容超过长度限制')
         if kind=='object':
             if any(k not in value for k in spec.get('required',[])):raise ValueError('模型返回的结果缺少必填字段')
             props=spec.get('properties',{})

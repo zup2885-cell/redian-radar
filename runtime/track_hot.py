@@ -51,6 +51,12 @@ DIRECTIONS = (
 )
 
 DIRECTION_MAP = {d['id']: d for d in DIRECTIONS}
+GENERAL_DIRECTIONS = (
+    dict(id='industry_news', short='行业动态', label='行业热点与新风向', desc='赛道最新动态、产品与平台变化'),
+    dict(id='methodology', short='实操干货', label='方法论与实操拆解', desc='步骤教程、效率工具与实战案例'),
+    dict(id='pitfalls', short='痛点避坑', label='对比评测与常见避坑', desc='选型对比、常见误区与真实体验'),
+)
+BILI_SOURCE = dict(id='bili_hot', name='哔哩哔哩热搜', kind='hot_list')
 
 EVENT_SOURCES = (
     {
@@ -322,6 +328,83 @@ def is_automotive_text(title, summary=''):
     return False
 
 
+def is_auto_profile(db, pid):
+    persona = workbench.persona(db, pid)
+    pillars = persona.get('pillars', [])
+    field = persona.get('field', '')
+    keywords = persona.get('keywords', [])
+    context = ' '.join([field, *keywords, *pillars])
+    override = r'(?<![a-z])ai(?![a-z])|人工智能|大模型|效率工具|数码|科技|游戏|短剧|编程|美妆|职场|烹饪|美食|健身|摄影|理财|宠物|母婴|家居|读书|教育'
+    if re.search(override, context, re.I) or any(term.casefold() in context.casefold() for term in NON_AUTO_EXCLUSIONS):
+        return False
+    automotive = lambda value: is_automotive_text(value) or bool(re.search(r'汽车|家用车|新能源汽车|摩托车|车评|车企|车型|买车|选车|试驾|用车|车主|车圈|燃油车', value))
+    if pid == 'legacy' and pillars and not any(map(automotive, pillars)):
+        return False
+    return pid == 'legacy' or automotive(context)
+
+
+def track_name(db, pid):
+    return '汽车' if is_auto_profile(db, pid) else workbench.profile(db, pid)['field']
+
+
+def track_key(db, pid):
+    return '汽车' if is_auto_profile(db, pid) else 'general'
+
+
+def _general_context(db, pid):
+    p = workbench.persona(db, pid)
+    pillars = p.get('pillars', [])[:4]
+    directions = [dict(id=f'pillar_{i}', short=label[:12], label=label, desc=label)
+                  for i, label in enumerate(pillars)] or list(GENERAL_DIRECTIONS)
+    keywords = p.get('keywords', [])
+    context = [*keywords, p.get('field', ''), *pillars, p.get('fit_topics', '')]
+    return directions, keywords, _topic_terms(context)
+
+
+def _topic_terms(values):
+    words = set()
+    for value in values:
+        for token in re.findall(r'[a-z][a-z0-9.+-]*|[\u3400-\u9fff]+', value.casefold()):
+            if re.fullmatch(r'[\u3400-\u9fff]+', token):
+                words.update(_bigrams(token) - {'内容','方法','话题','相关','拆解','评测','实测','实操','技巧','效率','教程','新闻','工具','热点','避坑','推荐','如何','怎么','对比','案例'})
+                if len(token) >= 2:
+                    words.add(token)
+            elif len(token) >= 2:
+                words.add(token)
+    return words
+
+
+def _general_story(title, summary, context):
+    directions, keywords, terms = context
+    text = f'{title} {summary}'.casefold()
+    def matches(term):
+        if term.isascii():
+            return bool(re.search(r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])', text))
+        return term in text
+
+    score = sum(min(len(term), 8) for term in terms if matches(term))
+    ranked = sorted(directions, key=lambda d: sum(matches(t) for t in _topic_terms([d['label']])), reverse=True)
+    if directions == list(GENERAL_DIRECTIONS):
+        index = 2 if re.search(r'对比|评测|风险|选择|避坑', text) else 1 if re.search(r'教程|步骤|工具|方法|实操', text) else 0
+        ranked = [directions[index]]
+    direction = ranked[0]
+    # Prefer visible product names and headline phrases over inferred entities.
+    keyword = next((key for key in keywords if key.casefold() in text), '')
+    names = re.findall(r'[A-Za-z][A-Za-z0-9.+-]{1,24}', title)
+    noun = next((name for name in names if name.casefold() != keyword.casefold()), '')
+    subject = (noun or re.split(r'[，。；：、！？]+', title.strip())[0])[:24]
+    query = ' '.join(dict.fromkeys(filter(None, [keyword, subject])))[:60]
+    treatment = {
+        'industry_news': '先给出可核对的出处和变化，再说明观众可以持续关注哪一点。',
+        'methodology': '录屏或实拍一个完整步骤，交代适用条件和验证方法。',
+        'pitfalls': '选一个具体选择做对比，说明适用条件，并把未经验证的结果留待实测。',
+    }.get(direction['id'], '用一项可核对的变化、操作或对比回应这个支柱下的观众问题。')
+    angle = dict(direction_id=direction['id'], direction_short=direction['short'],
+                 direction_label=direction['label'], kind='创作建议',
+                 text=f'从「{direction["label"]}」切入，围绕「{subject}」展开。{treatment}')
+    return score, [direction['id']], [angle], query
+
+
 def _normalize_title(text):
     return re.sub(r'[\s\W_]+', '', (text or '').lower())
 
@@ -464,7 +547,7 @@ def _http_get(url, timeout=FEED_TIMEOUT):
     return data
 
 
-def _fetch_douyin_hot_source(db_hot_rows=None, fetcher=None):
+def _fetch_douyin_hot_source(db_hot_rows=None, fetcher=None, auto=True):
     fetched_at = now_iso()
     rows = (fetcher() if fetcher else radar.fetch_hot())
     items = []
@@ -476,7 +559,7 @@ def _fetch_douyin_hot_source(db_hot_rows=None, fetcher=None):
         heat = r.get('hot_value')
         extra = (db_hot_rows or {}).get((rank, word)) or {}
         classified_auto = extra.get('track') == '汽车' or extra.get('related') is True
-        if not (is_automotive_text(word) or (classified_auto and not any(b.lower() in word.lower() for b in NON_AUTO_EXCLUSIONS))):
+        if auto and not (is_automotive_text(word) or (classified_auto and not any(b.lower() in word.lower() for b in NON_AUTO_EXCLUSIONS))):
             continue
         items.append({
             'source_id': 'douyin_hot',
@@ -503,19 +586,20 @@ def _fetch_douyin_hot_source(db_hot_rows=None, fetcher=None):
     }
 
 
-def _parse_rss_xml(raw_bytes, source_id, source_name, fetched_at):
+def _parse_rss_xml(raw_bytes, source_id, source_name, fetched_at, auto=True):
     text = raw_bytes.decode('utf-8', 'ignore').strip()
     root = ET.fromstring(text)
-    entries = root.findall('.//item')
+    entries = root.findall('.//item') + root.findall('.//{http://www.w3.org/2005/Atom}entry')
     items = []
     for entry in entries:
-        title = clean_html_text(entry.findtext('title') or '', limit=120)
-        link = safe_url(entry.findtext('link') or '')
-        pub = parse_timestamp(entry.findtext('pubDate') or '', reject_future=True)
-        desc = clean_html_text(entry.findtext('description') or '', limit=180)
+        title = clean_html_text(entry.findtext('title') or entry.findtext('{*}title') or '', limit=120)
+        atom_link = entry.find('{*}link')
+        link = safe_url(entry.findtext('link') or (atom_link.get('href') if atom_link is not None else '') or '')
+        pub = parse_timestamp(entry.findtext('pubDate') or entry.findtext('{*}published') or '', reject_future=True)
+        desc = clean_html_text(entry.findtext('description') or entry.findtext('{*}summary') or '', limit=180)
         if not title or not link:
             continue
-        if not is_automotive_text(title, desc):
+        if auto and not is_automotive_text(title, desc):
             continue
         items.append({
             'source_id': source_id,
@@ -533,10 +617,10 @@ def _parse_rss_xml(raw_bytes, source_id, source_name, fetched_at):
     return len(entries), items
 
 
-def _fetch_rss_source(source, http_get=None):
+def _fetch_rss_source(source, http_get=None, auto=True):
     fetched_at = now_iso()
     raw = (http_get or _http_get)(source['url'])
-    total, items = _parse_rss_xml(raw, source['id'], source['name'], fetched_at)
+    total, items = _parse_rss_xml(raw, source['id'], source['name'], fetched_at, auto)
     return {
         'id': source['id'],
         'name': source['name'],
@@ -547,6 +631,29 @@ def _fetch_rss_source(source, http_get=None):
         'fetched_at': fetched_at,
         'items': items,
     }
+
+
+def _hot_list_entries(rows, source):
+    fetched_at = now_iso()
+    return [dict(source_id=source['id'], source=source['name'], source_kind='hot_list',
+                 title=row['word'], summary=row['word'], url=source['search'] + urllib.parse.quote(row['word']),
+                 published_at='', collected_at=fetched_at, rank=row['rank'], hot_value=row['hot_value'])
+            for row in rows if isinstance(row.get('word'), str) and row['word'].strip()]
+
+
+def _local_hot_entries(db, day):
+    platforms = {
+        'douyin': ('douyin_hot', '抖音热榜', 'https://www.douyin.com/search/'),
+        'bilibili': ('bili_hot', '哔哩哔哩热搜', 'https://search.bilibili.com/all?keyword='),
+        'youtube': ('youtube_hot', 'YouTube 热榜', 'https://www.youtube.com/results?search_query='),
+        'x': ('x_hot', 'X 热榜', 'https://x.com/search?q='),
+    }
+    entries = []
+    for row in db.execute('select * from hot where day=? order by rank,platform', (day,)):
+        platform = row['platform']
+        ident, name, search = platforms.get(platform, (platform, platform, ''))
+        entries.extend(_hot_list_entries([dict(row)], dict(id=ident, name=name, search=search)))
+    return entries
 
 
 def _choose_best_title(sources):
@@ -598,7 +705,7 @@ def _event_fingerprint(title, day):
     return hashlib.sha1(base.encode('utf-8')).hexdigest()[:14]
 
 
-def _make_event_record(pid, sources, existing_id=None):
+def _make_event_record(pid, sources, existing_id=None, general=None):
     merged = _dedup_sources(sources)
     title = _choose_best_title(merged)
     summary = _choose_best_summary(merged)
@@ -610,9 +717,12 @@ def _make_event_record(pid, sources, existing_id=None):
     day = (published_at or first_seen_at)[:10]
     hot_src = next((s for s in merged if s.get('rank') is not None), None)
     primary = next((s for s in merged if s.get('source_kind') == 'news_rss'), merged[0])
-    directions = classify_directions(title, summary)
-    angles = build_angles(title, directions, summary)
-    kw = build_search_keyword(title)
+    if general is None:
+        directions = classify_directions(title, summary)
+        angles = build_angles(title, directions, summary)
+        kw = build_search_keyword(title)
+    else:
+        _, directions, angles, kw = _general_story(title, summary, general)
     fp = _event_fingerprint(title, day)
     profile_tag = hashlib.sha1(pid.encode('utf-8')).hexdigest()[:8]
     ident = existing_id or ('hot-event:' + profile_tag + ':' + fp)
@@ -638,7 +748,7 @@ def _make_event_record(pid, sources, existing_id=None):
     }
 
 
-def merge_raw_items(existing_rows, raw_items, pid):
+def merge_raw_items(existing_rows, raw_items, pid, general=None):
     """将新抓到的多源条目按同一事件合并，并保留已有事件 ID（维持收藏状态）。"""
     clusters = []
     for row in existing_rows:
@@ -684,7 +794,7 @@ def merge_raw_items(existing_rows, raw_items, pid):
     records = []
     used_ids = set()
     for cluster in clusters:
-        rec = _make_event_record(pid, cluster['sources'], existing_id=cluster['existing_id'])
+        rec = _make_event_record(pid, cluster['sources'], existing_id=cluster['existing_id'], general=general)
         if rec['id'] in used_ids:
             suffix = hashlib.sha1((rec['title'] + rec['primary_url']).encode('utf-8')).hexdigest()[:6]
             rec['id'] = f"{rec['id']}-{suffix}"
@@ -708,7 +818,11 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
     attempt_at = now_iso()
     fetchers = fetchers or {}
 
+    general = None if is_auto_profile(db, pid) else _general_context(db, pid)
+    sources = EVENT_SOURCES if general is None else (*EVENT_SOURCES, BILI_SOURCE)
+    label = track_name(db, pid)
     today_str = radar.today()
+    local_items = _local_hot_entries(db, today_str) if general is not None else []
     prev_hot = {
         (r['rank'], r['word']): r
         for r in radar.hot_items(db, today_str, radar.hot_context(db), 'douyin')
@@ -718,8 +832,14 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
         sid = src['id']
         try:
             if sid == 'douyin_hot':
-                return _fetch_douyin_hot_source(prev_hot, fetcher=fetchers.get('douyin_hot'))
-            return _fetch_rss_source(src, http_get=fetchers.get(sid))
+                return _fetch_douyin_hot_source(prev_hot, fetcher=fetchers.get('douyin_hot'), auto=general is None)
+            if sid == 'bili_hot':
+                import platforms
+                rows = (fetchers.get(sid) or platforms.bili_hot)()
+                items = _hot_list_entries(rows, dict(src, search='https://search.bilibili.com/all?keyword='))
+                return dict(id=sid, name=src['name'], ok=True, total_count=len(rows),
+                            matched_count=len(items), error='', fetched_at=now_iso(), items=items)
+            return _fetch_rss_source(src, http_get=fetchers.get(sid), auto=general is None)
         except Exception as exc:
             err = str(exc).strip() or type(exc).__name__
             return {
@@ -734,18 +854,18 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
             }
 
     results_by_id = {}
-    with ThreadPoolExecutor(max_workers=len(EVENT_SOURCES)) as pool:
-        futs = {pool.submit(run_source, src): src['id'] for src in EVENT_SOURCES}
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        futs = {pool.submit(run_source, src): src['id'] for src in sources}
         for fut in as_completed(futs):
             res = fut.result()
             results_by_id[res['id']] = res
 
-    ordered = [results_by_id[s['id']] for s in EVENT_SOURCES if s['id'] in results_by_id]
+    ordered = [results_by_id[s['id']] for s in sources if s['id'] in results_by_id]
 
     dy_res = results_by_id.get('douyin_hot')
     if dy_res and dy_res.get('ok') and dy_res.get('raw_hot_rows'):
         radar.save_hot(db, today_str, dy_res['raw_hot_rows'], 'douyin')
-        if classify_douyin:
+        if classify_douyin and general is None:
             radar.try_classify_hot(db, today_str, 'douyin')
             refreshed_hot = {
                 (r['rank'], r['word']): r
@@ -753,9 +873,9 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
             }
             dy_res = _fetch_douyin_hot_source(refreshed_hot, fetcher=lambda: dy_res['raw_hot_rows'])
             results_by_id['douyin_hot'] = dy_res
-            ordered = [results_by_id[s['id']] for s in EVENT_SOURCES if s['id'] in results_by_id]
+            ordered = [results_by_id[s['id']] for s in sources if s['id'] in results_by_id]
 
-    raw_items = [item for res in ordered for item in (res.get('items') or [])]
+    raw_items = [item for res in ordered for item in (res.get('items') or [])] + local_items
     ok_sources = [res for res in ordered if res['ok']]
     failed_sources = [res for res in ordered if not res['ok']]
 
@@ -778,7 +898,7 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
         for r in ordered
     ]
 
-    if not ok_sources:
+    if not ok_sources and not local_items:
         status = 'failed'
         message = '本次所有热点来源读取失败，已保留之前保存的记录。'
     else:
@@ -790,7 +910,7 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
                 (pid, cutoff),
             )
         ]
-        merged_records = merge_raw_items(existing, raw_items, pid)
+        merged_records = merge_raw_items(existing, raw_items, pid, general=general)
         with db:
             # Keep saved events so the user's source and collection remain reviewable.
             db.execute('''delete from track_hot_events where profile_id=? and day<? and id not in (
@@ -831,16 +951,20 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
                     rec['updated_at'],
                 ))
         last_success_at = attempt_at
-        if not raw_items:
+        if not ok_sources:
+            last_success_at = prev_run['last_success_at'] if prev_run else ''
+            status = 'failed'
+            message = '本次公开来源读取失败，已合并本地热榜记录。'
+        elif not raw_items:
             status = 'empty'
-            message = f'已检查 {len(ok_sources)}/{len(ordered)} 个来源，本轮暂无新的汽车热点，旧记录已保留。'
+            message = f'已检查 {len(ok_sources)}/{len(ordered)} 个来源，本轮暂无新的「{label}」热点，旧记录已保留。'
         elif failed_sources:
             status = 'partial'
             bad_names = '、'.join(r['name'] for r in failed_sources)
-            message = f'已更新 {len(raw_items)} 条汽车线索（{bad_names} 暂未读到，已保留旧记录）。'
+            message = f'已更新 {len(raw_items)} 条「{label}」线索（{bad_names} 暂未读到，已保留旧记录）。'
         else:
             status = 'ok'
-            message = f'已从 {len(ok_sources)} 个来源更新 {len(raw_items)} 条汽车线索，合并后共 {len(merged_records)} 件车圈事件。'
+            message = f'已从 {len(ok_sources)} 个来源更新 {len(raw_items)} 条「{label}」线索，合并后共 {len(merged_records)} 件热点事件。'
 
     db.execute('''
         insert into track_hot_runs(profile_id, kind, status, message, last_attempt_at, last_success_at, sources_json, query)
@@ -856,7 +980,7 @@ def _refresh_events_unlocked(db, pid, fetchers=None, classify_douyin=False):
     return build(db, pid)
 
 
-def _clean_track_items(raw_rows):
+def _clean_track_items(raw_rows, auto=True):
     """按 7 天发布时间过滤、按视频 ID 去重、按公开点赞倒序整理抖音搜索样本。"""
     if not isinstance(raw_rows, list) or not raw_rows:
         return [], 0
@@ -882,7 +1006,7 @@ def _clean_track_items(raw_rows):
         item['url'] = 'https://www.douyin.com/video/' + ident
         item['desc'] = (item.get('desc') or '')[:5000]
         item['author'] = (item.get('author') or '')[:150]
-        if not is_automotive_text(item['desc']):
+        if auto and not is_automotive_text(item['desc']):
             excluded += 1
             continue
         # 保留有效的公开收藏/转发数（缺失仍留 None，不补 0）
@@ -900,18 +1024,21 @@ def _clean_track_items(raw_rows):
 
 
 def search_videos(db, pid, query, reader=None):
-    """手动搜索抖音近 7 天汽车赛道视频样本（按点赞排序去重）。"""
+    """手动搜索抖音近 7 天赛道视频样本（按点赞排序去重）。"""
     init_schema(db)
     query = workbench.text(query, '搜索词', 60, True)
-    if any(bad.lower() in query.lower() for bad in NON_AUTO_EXCLUSIONS):
+    track = track_key(db, pid)
+    auto = track == '汽车'
+    run_kind = 'videos' if auto else 'videos:general'
+    if auto and any(bad.lower() in query.lower() for bad in NON_AUTO_EXCLUSIONS):
         raise ValueError('汽车赛道请搜索车企、车型或用车相关词。')
     account = radar.account(db)
     attempt_at = now_iso()
 
     def save_run(status, message, success_at=None):
         prev = db.execute(
-            "select last_success_at from track_hot_runs where profile_id=? and kind='videos'",
-            (pid,),
+            "select last_success_at from track_hot_runs where profile_id=? and kind=?",
+            (pid, run_kind),
         ).fetchone()
         keep_success = success_at if success_at is not None else (prev['last_success_at'] if prev else '')
         db.execute('''
@@ -923,7 +1050,7 @@ def search_videos(db, pid, query, reader=None):
                 last_attempt_at=excluded.last_attempt_at,
                 last_success_at=excluded.last_success_at,
                 query=excluded.query
-        ''', (pid, 'videos', status, message, attempt_at, keep_success, '[]', query))
+        ''', (pid, run_kind, status, message, attempt_at, keep_success, '[]', query))
         db.commit()
 
     if not account.get('logged_in'):
@@ -946,11 +1073,11 @@ def search_videos(db, pid, query, reader=None):
     started = workbench.stamp()
     db.execute('''
         insert into track_video_searches(profile_id, track, query, status, message, started_at)
-        values(?, '汽车', ?, 'running', '正在搜索抖音近 7 天汽车视频样本…', ?)
+        values(?, ?, ?, 'running', ?, ?)
         on conflict(profile_id, track) do update set
             query=excluded.query, status='running', message=excluded.message,
             started_at=excluded.started_at, finished_at=''
-    ''', (pid, query, started))
+    ''', (pid, track, query, f'正在搜索抖音近 7 天「{track_name(db,pid)}」视频样本…', started))
     db.commit()
     # Reserve the interval before the request; a failed request still counts.
     radar.set_account(db, last_search_at=time.time(), last_read_kind='hot_video_search')
@@ -966,18 +1093,18 @@ def search_videos(db, pid, query, reader=None):
                 'PLATFORM_BLOCKED': '抖音搜索弹出了安全验证，请点击「打开抖音验证窗口」本人完成验证后重试；之前保存的结果仍保留。',
                 'RATE_LIMITED': radar.MESSAGES['RATE_LIMITED'],
                 'TIMEOUT': '抖音搜索超时，无法确认结果。已有记录已保留，请稍后再试。',
-                'NO_PUBLIC_DATA': f'本次搜索「{query}」在近 7 天内未读到公开视频样本，可以换个更常见的车型或车企词试试。',
+                'NO_PUBLIC_DATA': f'本次搜索「{query}」在近 7 天内未读到公开视频样本，可以换个更常见的赛道关键词。',
             }
             msg = messages.get(code, '抖音搜索暂时不可用，已保留之前的视频样本，请稍后再试。')
             db.execute('''
                 update track_video_searches set status='failed', message=?, finished_at=?
-                where profile_id=? and track='汽车'
-            ''', (msg, workbench.stamp(), pid))
+                where profile_id=? and track=?
+            ''', (msg, workbench.stamp(), pid, track))
             db.commit()
             save_run('blocked' if code == 'PLATFORM_BLOCKED' else 'failed', msg)
             raise ValueError(msg)
 
-        items, excluded = _clean_track_items(response.get('items'))
+        items, excluded = _clean_track_items(response.get('items'), auto=auto)
         observed = workbench.stamp()
         radar.set_account(
             db, status='ready', blocked_at=0, last_search_at=time.time(),
@@ -987,27 +1114,28 @@ def search_videos(db, pid, query, reader=None):
             msg = f'近 7 天内按「{query}」没有找到符合条件的公开视频，之前保存的结果已保留。'
             db.execute('''
                 update track_video_searches set status='done', message=?, finished_at=?
-                where profile_id=? and track='汽车'
-            ''', (msg, observed, pid))
+                where profile_id=? and track=?
+            ''', (msg, observed, pid, track))
             db.commit()
             save_run('empty', msg, success_at=attempt_at)
             return msg
 
         with db:
-            db.execute("delete from track_video_results where profile_id=? and track='汽车'", (pid,))
+            db.execute("delete from track_video_results where profile_id=? and track=?", (pid, track))
             for pos, item in enumerate(items, 1):
                 db.execute('''
                     insert into track_video_results(profile_id, track, video_id, position, document, observed_at)
-                    values(?, '汽车', ?, ?, ?, ?)
-                ''', (pid, item['aweme_id'], pos, json.dumps(item, ensure_ascii=False), observed))
+                    values(?, ?, ?, ?, ?, ?)
+                ''', (pid, track, item['aweme_id'], pos, json.dumps(item, ensure_ascii=False), observed))
             msg = f'按「{query}」读到 {len(items)} 条近 7 天抖音公开视频样本（按点赞排序，仅作搜索样本参考）。'
             if excluded:
-                msg += f'另有 {excluded} 条发布时间不明、超过 7 天或非汽车内容未展示。'
+                scope = '或非汽车内容' if auto else ''
+                msg += f'另有 {excluded} 条资料不全、超出时间范围{scope}未展示。'
             db.execute('''
                 update track_video_searches
                 set status='done', message=?, finished_at=?, last_success_at=?, last_success_query=?
-                where profile_id=? and track='汽车'
-            ''', (msg, observed, observed, query, pid))
+                where profile_id=? and track=?
+            ''', (msg, observed, observed, query, pid, track))
         save_run('ok', msg, success_at=attempt_at)
         return msg
     except ValueError:
@@ -1016,8 +1144,8 @@ def search_videos(db, pid, query, reader=None):
         msg = '读取抖音赛道视频时出现异常，已有结果已保留。'
         db.execute('''
             update track_video_searches set status='failed', message=?, finished_at=?
-            where profile_id=? and track='汽车'
-        ''', (msg, workbench.stamp(), pid))
+            where profile_id=? and track=?
+        ''', (msg, workbench.stamp(), pid, track))
         db.commit()
         save_run('failed', msg)
         raise ValueError(msg) from None
@@ -1066,21 +1194,24 @@ def _event_sort_key(ev):
 
 def videos_payload(db, pid):
     init_schema(db)
+    track = track_key(db, pid)
+    general = None if track == '汽车' else _general_context(db, pid)
+    direction_map = DIRECTION_MAP if general is None else {d['id']: d for d in general[0]}
     now_ep = now_cst().timestamp()
     saved_map = _saved_topic_map(db, pid)
     lib_map = _library_comment_map(db, pid)
     search_row = db.execute(
-        "select * from track_video_searches where profile_id=? and track='汽车'",
-        (pid,),
+        "select * from track_video_searches where profile_id=? and track=?",
+        (pid, track),
     ).fetchone()
     run_row = db.execute(
-        "select * from track_hot_runs where profile_id=? and kind='videos'",
-        (pid,),
+        "select * from track_hot_runs where profile_id=? and kind=?",
+        (pid, 'videos' if general is None else 'videos:general'),
     ).fetchone()
     items = []
     for row in db.execute(
-        "select document, observed_at from track_video_results where profile_id=? and track='汽车' order by position",
-        (pid,),
+        "select document, observed_at from track_video_results where profile_id=? and track=? order by position",
+        (pid, track),
     ):
         try:
             raw = json.loads(row['document'])
@@ -1096,8 +1227,11 @@ def videos_payload(db, pid):
         title = (raw.get('desc') or '').strip() or '无标题抖音视频'
         author = (raw.get('author') or '').strip() or '未知博主'
         lib_info = lib_map.get(vid) or {'in_library': False, 'comment_sample_count': 0, 'comments_status': ''}
-        directions = classify_directions(title)
-        angles = build_angles(title, directions)
+        if general is None:
+            directions = classify_directions(title)
+            angles = build_angles(title, directions)
+        else:
+            _, directions, angles, _ = _general_story(title, '', general)
         items.append({
             'id': ident,
             'aweme_id': vid,
@@ -1114,7 +1248,7 @@ def videos_payload(db, pid):
             'published_at': published_at,
             'collected_at': parse_timestamp(row['observed_at'] or '') or (row['observed_at'] or ''),
             'in_7d': in_7d,
-            'directions': [DIRECTION_MAP[d] for d in directions if d in DIRECTION_MAP],
+            'directions': [direction_map[d] for d in directions if d in direction_map],
             'direction_ids': directions,
             'angles': angles,
             'angle': '[创作建议] ' + (angles[0]['text'] if angles else ''),
@@ -1141,12 +1275,20 @@ def videos_payload(db, pid):
 
 def build(db, pid):
     init_schema(db)
+    auto = is_auto_profile(db,pid)
+    general = None if auto else _general_context(db,pid)
+    directions = list(DIRECTIONS) if auto else general[0]
+    direction_map = {d['id']: d for d in directions}
     saved_map = _saved_topic_map(db, pid)
     rows = db.execute(
         'select * from track_hot_events where profile_id=? order by coalesce(nullif(published_at, ""), collected_at) desc',
         (pid,),
     ).fetchall()
 
+    if general is not None:
+        local = _local_hot_entries(db, radar.today())
+        if local:
+            rows = merge_raw_items(rows, local, pid, general=general)
     now_ep = now_cst().timestamp()
     events = []
     for r in rows:
@@ -1162,6 +1304,15 @@ def build(db, pid):
             angles = json.loads(r['angles_json'] or '[]')
         except ValueError:
             angles = []
+        if auto and dir_ids and not any(d in DIRECTION_MAP for d in dir_ids):
+            if not is_automotive_text(r['title'], r['summary']):
+                continue
+            dir_ids = classify_directions(r['title'], r['summary'])
+            angles = build_angles(r['title'], dir_ids, r['summary'])
+        score = 0
+        keyword = r['search_keyword'] or build_search_keyword(r['title'])
+        if general is not None:
+            score, dir_ids, angles, keyword = _general_story(r['title'], r['summary'], general)
         first_seen_at = min((s.get('first_seen_at') or s.get('collected_at') for s in sources if s.get('first_seen_at') or s.get('collected_at')), default=r['collected_at'])
         published_at = parse_timestamp(r['published_at'], reject_future=True)
         ref_ep = to_epoch(published_at or first_seen_at) or 0
@@ -1186,7 +1337,7 @@ def build(db, pid):
             'hot_rank': r['hot_rank'],
             'hot_value': r['hot_value'],
             'direction_ids': dir_ids,
-            'directions': [DIRECTION_MAP[d] for d in dir_ids if d in DIRECTION_MAP],
+            'directions': [direction_map[d] for d in dir_ids if d in direction_map],
             'angles': angles,
             'angle': '[创作建议] ' + (angles[0]['text'] if angles else ''),
             'why': (
@@ -1194,13 +1345,27 @@ def build(db, pid):
                 + (f" · 发布于 {published_at[:16].replace('T', ' ')}" if published_at else f" · 首次采集 {first_seen_at[:16].replace('T', ' ')}")
                 + (f" · {r['primary_url']}" if r['primary_url'] else '')
             ),
-            'search_keyword': r['search_keyword'] or build_search_keyword(r['title']),
+            'search_keyword': keyword,
+            'track_match': auto or score > 0,
+            'track_match_label': '赛道相关' if auto or score else '跨界参考',
+            '_track_score': score,
             'fav': r['id'] in saved_map,
             'saved_id': saved_map.get(r['id']),
         }
         events.append(ev)
 
-    events.sort(key=_event_sort_key, reverse=True)
+    if auto:
+        events.sort(key=_event_sort_key, reverse=True)
+    else:
+        matched = sorted((e for e in events if e['track_match']),
+                         key=lambda e: (e['_track_score'], *_event_sort_key(e)), reverse=True)
+        cross_track = sorted((e for e in events if not e['track_match']),
+                             key=lambda e: (*_event_sort_key(e), -(e['hot_rank'] or 1000)), reverse=True)
+        shortlist = matched + cross_track[:max(0, 8-len(matched))]
+        included = {e['id'] for e in shortlist}
+        events = shortlist + [e for e in events if e['fav'] and e['id'] not in included]
+    for event in events:
+        event.pop('_track_score')
 
     run_row = db.execute(
         "select * from track_hot_runs where profile_id=? and kind='events'",
@@ -1229,13 +1394,15 @@ def build(db, pid):
             suggested.append(kw)
         if len(suggested) >= 4:
             break
-    for q in DEFAULT_VIDEO_QUERIES:
+    for q in (DEFAULT_VIDEO_QUERIES if auto else general[1]):
         if q not in suggested:
             suggested.append(q)
 
     return {
-        'directions': list(DIRECTIONS),
-        'sources': [{'id': s['id'], 'name': s['name'], 'kind': s['kind']} for s in EVENT_SOURCES],
+        'track_name': track_name(db,pid),
+        'is_auto_track': auto,
+        'directions': directions,
+        'sources': [{'id': s['id'], 'name': s['name'], 'kind': s['kind']} for s in (EVENT_SOURCES if auto else (*EVENT_SOURCES, BILI_SOURCE))],
         'events': events,
         'event_run': event_run,
         'videos': vids['items'],

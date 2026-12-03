@@ -13,8 +13,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'runtime'))
-# Runtime captures BAOKUAN_DATA on import; isolate BEFORE importing any app module.
-TEST_DATA = tempfile.TemporaryDirectory()
 os.environ['BAOKUAN_DISABLE_COVER_FETCH'] = '1'
 
 
@@ -30,9 +28,10 @@ def _tiny_png():
 class CreatorFeedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault('BAOKUAN_DATA', TEST_DATA.name)
         cls.radar = importlib.import_module('radar')
-        cls.path = (Path(cls.radar.DATA) / 'radar.sqlite3').resolve()
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.enterClassContext(mock.patch.object(cls.radar,'DATA',root))
+        cls.path = root / 'radar.sqlite3'
         assert 'Application Support/BaokuanRadar' not in str(cls.path), 'Tests must never touch production DB'
         with sqlite3.connect('file:/Users/m3air/Library/Application Support/BaokuanRadar/radar.sqlite3?mode=ro', uri=True) as source:
             with sqlite3.connect(cls.path) as target:
@@ -43,6 +42,7 @@ class CreatorFeedTests(unittest.TestCase):
         cls.studio_api = importlib.import_module('studio_api')
         cls.monitor = importlib.import_module('monitor')
         cls.db = cls.radar.connect()
+        cls.addClassCleanup(cls.db.close)
         cls.studio_api.init_schema(cls.db)
         cls.pid = cls.studio_api.current(cls.db)
         # The copied production snapshot may already contain viewed markers.

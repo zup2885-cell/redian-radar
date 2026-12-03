@@ -1,20 +1,18 @@
 """Isolated unit & integration tests for 赛道热点 (track_hot)."""
 import asyncio
 import json
-import os
+from datetime import timedelta
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class TrackHotTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp_dir = Path(tempfile.mkdtemp(prefix='baokuan_track_hot_test_'))
-        # Set BAOKUAN_DATA BEFORE importing runtime modules to guarantee production isolation.
-        os.environ['BAOKUAN_DATA'] = str(cls.tmp_dir)
+        cls.tmp_dir = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='baokuan_track_hot_test_')))
         root = Path(__file__).resolve().parents[1]
         if str(root / 'runtime') not in sys.path:
             sys.path.insert(0, str(root / 'runtime'))
@@ -24,15 +22,12 @@ class TrackHotTests(unittest.TestCase):
         import dy_worker
         import workbench
 
+        cls.enterClassContext(patch.multiple(radar, DATA=cls.tmp_dir, DY_STATE=cls.tmp_dir/'dy-account'))
         cls.radar = radar
         cls.studio_api = studio_api
         cls.track_hot = track_hot
         cls.dy_worker = dy_worker
         cls.workbench = workbench
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
 
     def _fresh_db(self):
         db_file = self.tmp_dir / 'radar.sqlite3'
@@ -193,7 +188,7 @@ class TrackHotTests(unittest.TestCase):
                     'favorites': 420,
                     'shares': 180,
                     'views': None,
-                    'published_at': '2026-11-22T06:00:00+00:00',
+                    'published_at': (self.radar.now()-timedelta(hours=2)).isoformat(),
                 },
                 {
                     'aweme_id': '7711000000000000002',
@@ -205,7 +200,7 @@ class TrackHotTests(unittest.TestCase):
                     'favorites': 1200,
                     'shares': 650,
                     'views': None,
-                    'published_at': '2026-11-22T04:00:00+00:00',
+                    'published_at': (self.radar.now()-timedelta(hours=4)).isoformat(),
                 },
             ]
             msg = self.track_hot.search_videos(

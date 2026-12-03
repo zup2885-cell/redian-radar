@@ -9,7 +9,8 @@ import json
 import re
 import uuid
 import time
-from urllib.parse import parse_qs, urlsplit, unquote
+import unicodedata
+from urllib.parse import unquote
 
 import radar
 import workbench
@@ -205,20 +206,6 @@ def hot_items(db, pid, day):
     return result
 
 
-def all_data(db, pid):
-    vs = library(db, pid)
-    creators = accounts(db, pid)
-    profile = workbench.profile(db, pid)
-    ideas = recommendations(db, pid, vs)
-    saved = [topic_card(t, vs) for t in saved_topics(db, pid)]
-    return dict(ok=True, ip=dict(name=profile['name'], field=profile['field']), profile=profile,
-                topics=ideas, pool=ideas + saved, hots=hot_items(db, pid, radar.today()),
-                library=vs, accounts=creators, project=prefs(db, pid).get('project'),
-                monitor=dict(ok=True, creators=len(creators), videos=len(vs), comments=sum(v['sample_count'] for v in vs)),
-                counts=dict(creators=len(creators), videos=len(vs), comments=sum(v['sample_count'] for v in vs)),
-                connection=radar.setting(db, 'qovia_connection_state') or {}, latest_only=latest.enabled(db))
-
-
 def home(db, pid):
     vs = library(db, pid)
     favs = []
@@ -236,25 +223,40 @@ def home(db, pid):
 
 def own_metrics(db,pid):
     connected = own_account.metrics(db,pid)
-    if connected is not None:
+    if connected and connected['ok']:
         return connected
     day=date.fromisoformat(radar.today())
     rows={r['day']:dict(r) for r in db.execute('select * from studio_account_snapshots where profile_id=? order by day',(pid,))}
     latest_row=next(reversed(rows.values()),None) if rows else None
     current=rows.get(day.isoformat()); yesterday=rows.get((day-timedelta(days=1)).isoformat()); week=rows.get((day-timedelta(days=7)).isoformat())
-    return dict(fans=latest_row['fans'] if latest_row else None,
+    if connected and not latest_row:
+        return connected
+    return dict(connected or {}, fans=latest_row['fans'] if latest_row else None,
         today=current['fans']-yesterday['fans'] if current and yesterday else None,
         week=current['fans']-week['fans'] if current and week else None,
         today_ready=bool(current and yesterday and week),ok=bool(latest_row),
-        fetched_at=latest_row['updated_at'] if latest_row else '',source='手动记录' if rows else '',
+        fetched_at=latest_row['updated_at'] if latest_row else '',source=latest_row['source'] if latest_row else '',
         reason='粉丝统计待接入，可先记录每日粉丝数。' if not rows else '按手动记录的每日快照计算，缺少对应日期时不计算增长。')
 
 
 def identity(db, pid):
-    p = workbench.profile(db, pid)
-    extra = prefs(db, pid).get('identity') or {}
-    return dict(extra, id=pid, IP名称=p['name'], 一句话定位=p['field'], 目标受众=p['audience'],
-                视频形式=p['format'], 雷达关键词='、'.join(p['keywords']), 禁区=p['constraints'])
+    p = workbench.persona(db, pid)
+    result = {label: p.get(key, '') for label, key in workbench.PERSONA_FIELDS.items()}
+    pillars = p.get('pillars', [])
+    return dict(result, id=pid, IP名称=p.get('name', ''), 一句话定位=p.get('field', ''),
+                目标受众=p.get('audience', ''), 视频形式=p.get('format', ''),
+                雷达关键词='、'.join(p.get('keywords', [])), 禁区=p.get('constraints', ''),
+                内容支柱='、'.join(pillars), pillars=pillars, is_auto_track=track_hot.is_auto_profile(db, pid))
+
+
+def available_categories(db, pid):
+    if track_hot.is_auto_profile(db, pid):
+        return ['选车建议','实车试驾','用车知识','车型介绍','观点讨论','其他']
+    pillars = workbench.persona(db, pid).get('pillars', [])
+    saved = (prefs(db, pid).get('video_categories') or {}).values()
+    return list(dict.fromkeys(x for x in [
+        *pillars, '干货教程','案例拆解','观点讨论','测评对比','行业热点','故事复盘','其他', *saved
+    ] if x))
 
 
 def all_data(db, pid):
@@ -277,7 +279,7 @@ def all_data(db, pid):
         recommendation_feed=today_recommendations.build(db,pid,topics,videos),
         creator_feed=creator_feed.build(db,pid,videos,creators),
         track_hot=track_hot.build(db,pid),
-        video_breakdown=vb)
+        video_breakdown=vb, available_categories=available_categories(db,pid))
 
 
 def read(db, route, query, job):
@@ -326,8 +328,15 @@ def read(db, route, query, job):
                              status=status, error=state.get('error', ''), active=running))
         return dict(ok=True, jobs=jobs, job=job)
     if route == '/research':
+        import studio_analytics
         import studio_research
-        return dict(ok=True, accounts=accounts(db, pid), videos=library(db, pid),
+        import weekly
+        videos = library(db, pid)
+        analytics = studio_analytics.build(db, pid, accounts(db, pid), videos, query.get('range', '0'))
+        return dict(ok=True, videos=videos, **analytics,
+            available_categories=available_categories(db, pid),
+            weekly_current=weekly.summary(db, pid, 'current'),
+            weekly_previous=weekly.summary(db, pid, 'previous'),
             comparisons=[workbench.comparison(db,r[0]) for r in db.execute(
                 'select id from research_comparisons where profile_id=? order by created_at desc limit 20', (pid,))],
             job=job,run=studio_research.state(db,pid))
@@ -338,7 +347,7 @@ def read(db, route, query, job):
     raise ValueError('找不到这个功能')
 
 
-def store(db, pid, title, source_id='', vid=None, index=None, document=None):
+def store(db, pid, title, source_id='', vid=None, index=None, document=None, regenerated=False):
     title = workbench.text(title, '选题名称', 200, True)
     prior = db.execute('select topic_id from studio_topic_sources where profile_id=? and source_id=?', (pid, source_id)).fetchone() if source_id else None
     if prior:
@@ -375,6 +384,9 @@ def store(db, pid, title, source_id='', vid=None, index=None, document=None):
         if same:
             return same, False
         topic = workbench.save_topic(db, dict(profile_id=pid, document=document or dict(title=title), source_ids=[vid] if vid else []))
+    if regenerated and document:
+        updated = dict(topic['document'], opening=document['opening'], angle=document['angle'])
+        topic = workbench.save_topic(db, dict(profile_id=pid,id=topic['id'],document=updated))
     if source_id:
         db.execute('insert or replace into studio_topic_sources values(?,?,?)', (pid, source_id, topic['id']))
         db.commit()
@@ -389,7 +401,8 @@ def _resolve_topic_item(data, ident):
     vb_ideas = [idea for row in vb_items for idea in row.get('ideas', [])]
     th = data.get('track_hot') or {}
     hot_candidates = list(th.get('events') or []) + list(th.get('videos') or [])
-    item = next((x for x in data['topics'] + data['hots'] + data['pool'] + feed_topics + vb_ideas + hot_candidates if x['id'] == ident), None)
+    rewritten = [x for x in (data.get('recommendation_feed') or {}).get('items', []) if x.get('regenerated')]
+    item = next((x for x in rewritten + data['topics'] + data['hots'] + data['pool'] + feed_topics + vb_ideas + hot_candidates if x['id'] == ident), None)
     if item:
         return item
     all_videos = list(data['library']) + [v for v in vb_items if v['id'] not in {x['id'] for x in data['library']}]
@@ -483,7 +496,9 @@ def mutate(db, route, body, method='POST'):
     if route == '/videos/category':
         vid=body.get('id');workbench.get_ref(db,vid,pid)
         category=workbench.text(body.get('category'),'作品分类',30)
-        if category not in ('','选车建议','实车试驾','用车知识','车型介绍','观点讨论','其他'):raise ValueError('作品分类不正确')
+        if (track_hot.is_auto_profile(db, pid) and category and category not in available_categories(db, pid)
+                or any(unicodedata.category(char).startswith('C') for char in (body.get('category') or ''))):
+            raise ValueError('作品分类不正确')
         values=dict(prefs(db,pid).get('video_categories') or {});values[vid]=category;put_prefs(db,pid,video_categories=values)
         return dict(ok=True)
     if route == '/topics/stage':
@@ -515,6 +530,11 @@ def mutate(db, route, body, method='POST'):
                     (day,text,color,int(body.get('remind',True)),clock,stamp,body.get('id'),pid)).rowcount
                 if not changed:
                     raise ValueError('找不到这条待办')
+            db.commit()
+        elif action == 'delete':
+            if not db.execute('delete from studio_notes where id=? and profile_id=?',
+                              (body.get('id'), pid)).rowcount:
+                raise ValueError('找不到这条待办')
             db.commit()
         elif action == 'toggle':
             if not db.execute('update studio_notes set done=1-done,updated_at=? where id=? and profile_id=?',
@@ -551,7 +571,8 @@ def mutate(db, route, body, method='POST'):
         if body['fav']:
             if not item:raise ValueError('找不到这条选题')
             topic, added = store(db,pid,item['title'],ident,item.get('video_id'),item.get('topic_index'),
-                dict(title=item['title'],angle=item.get('angle',''),opening=item.get('opening',''),reason=item.get('why','')))
+                dict(title=item['title'],angle=item.get('angle',''),opening=item.get('opening',''),reason=item.get('why','')),
+                regenerated=item.get('regenerated',False))
             return dict(ok=True,id=topic['id'],added_count=int(added))
         tid = (item or {}).get('saved_id') or ident
         row = db.execute('select id from production_topics where id=? and profile_id=?',(tid,pid)).fetchone()
@@ -575,39 +596,13 @@ def mutate(db, route, body, method='POST'):
         else:
             topic,_=store(db,pid,name,(item or {}).get('id',''),(item or {}).get('video_id') or ref_vid,(item or {}).get('topic_index'),
                 dict(title=name,angle=(item or {}).get('angle',''),opening=(item or {}).get('opening',''),
-                     reason=(item or {}).get('why','')))
+                     reason=(item or {}).get('why','')), regenerated=(item or {}).get('regenerated',False))
             topic=workbench.save_topic(db,dict(profile_id=pid,id=topic['id'],stage='ready',
                 document=dict(topic['document'],title=name)))
         put_prefs(db,pid,project_id=topic['id'])
         return dict(ok=True,project=topic)
     if route == '/monitor/refresh':
-        return dict(ok=True)
-        card = next((x for x in data['pool']+data['hots'] if x['id']==ident),None)
-        if not card:
-            raise ValueError('找不到这条选题')
-        if body['fav']:
-            topic, _ = store(db,pid,card['title'],ident,card.get('video_id'),card.get('topic_index'))
-        else:
-            tid = card.get('saved_id') or ident
-            topic = workbench.get_topic(db,tid)
-            if topic['profile_id'] != pid:
-                raise ValueError('找不到这条选题')
-            topic = workbench.save_topic(db,dict(profile_id=pid,id=tid,stage='parked'))
-        return dict(ok=True,id=topic['id'])
-    if route == '/projects':
-        name=workbench.text(body.get('name'),'选题名称',200,True)
-        source=body.get('ref_id')
-        data=all_data(db,pid)
-        card=next((x for x in data['pool'] if x['id']==source),None)
-        if card and card.get('saved_id'):
-            topic=workbench.get_topic(db,card['saved_id'])
-        else:
-            topic,_=store(db,pid,name,source or '',card.get('video_id') if card else None,card.get('topic_index') if card else None)
-        document=dict(topic['document'],title=name)
-        topic=workbench.save_topic(db,dict(profile_id=pid,id=topic['id'],document=document,stage='ready'))
-        project=dict(id=topic['id'],name=name,videos=topic['source_ids'])
-        put_prefs(db,pid,project=project)
-        return dict(ok=True,project=project)
+        return dict(ok=True, monitor=own_metrics(db, pid))
     if route == '/done_topics' or route.startswith('/topics/') and route.endswith('/mark_done'):
         ident=unquote(route.split('/')[2]) if route.startswith('/topics/') else ''
         data=all_data(db,pid)
@@ -624,17 +619,19 @@ def mutate(db, route, body, method='POST'):
     if route == '/ips' or route.startswith('/ips/'):
         ident=route.rsplit('/',1)[-1] if route!='/ips' else uuid.uuid4().hex
         old=workbench.profile(db,ident) if route!='/ips' else dict(id=ident,name='',field='',audience='',format='',keywords=[],creators=[],materials=[],constraints='')
-        fields={'IP名称':'name','一句话定位':'field','目标受众':'audience','视频形式':'format','禁区':'constraints'}
+        fields={'IP名称':'name','一句话定位':'field','目标受众':'audience','视频形式':'format','禁区':'constraints',
+                **workbench.PERSONA_FIELDS}
         for source,target in fields.items():
             if source in body:old[target]=body[source]
         if '雷达关键词' in body:
-            old['keywords']=[s.strip() for s in re.split(r'[、，,\n]',body['雷达关键词']) if s.strip()][:20]
+            keywords = body['雷达关键词']
+            old['keywords'] = ([s.strip() for s in re.split(r'[、，,\n]',keywords) if s.strip()][:20]
+                               if isinstance(keywords, str) else keywords)
         if not old['field']:old['field']=old['name']
         if route=='/ips':
-            workbench.text(old['name'],'IP名称',40,True)
+            workbench.validate_profile(old)
             db.execute('insert into research_profiles values(?,?,?,?)',(ident,workbench.encode(old),workbench.stamp(),workbench.stamp()));db.commit()
         else:workbench.save_profile(db,old)
-        put_prefs(db,ident,identity={k:workbench.text(v,k,2000) for k,v in body.items()})
         return dict(ok=True,id=ident)
     if route == '/accounts':
         row=monitor.add_creator(db,dict(profile_id=pid,url=body.get('url')))
@@ -643,17 +640,43 @@ def mutate(db, route, body, method='POST'):
             db.execute('update monitored_creators set display_name=? where id=?',(name,row['id']));db.commit()
         return dict(ok=True,id=row['id'])
     if route.startswith('/accounts/'):
-        ident=route.rsplit('/',1)[-1];monitor.creator(db,ident,pid)
-        if 'enabled' in body:monitor.set_enabled(db,ident,pid,body['enabled'])
+        ident=route.rsplit('/',1)[-1]
+        if method == 'DELETE':
+            monitor.delete_creator(db, ident, pid)
+            extra = dict(prefs(db,pid).get('accounts') or {})
+            if ident in extra:
+                del extra[ident]
+                put_prefs(db,pid,accounts=extra)
+            return dict(ok=True)
+        monitor.creator(db,ident,pid)
+        if 'followers' in body:
+            fans = body['followers']
+            if fans is not None and (type(fans) is not int or not 0 <= fans <= 9007199254740991):
+                raise ValueError('粉丝数须为非负整数或留空')
+        if 'signature' in body:
+            if not isinstance(body['signature'], str) or len(body['signature']) > 300:
+                raise ValueError('签名须为 300 字以内的文字')
+        if 'enabled' in body and type(body['enabled']) is not bool:
+            raise ValueError('跟踪状态不正确。')
         if 'name' in body:
             name=workbench.text(body['name'],'账号名',60,True)
-            db.execute('update monitored_creators set display_name=? where id=?',(name,ident));db.commit()
-        extra=dict((prefs(db,pid).get('accounts') or {}).get(ident,{}))
+        data=dict(prefs(db,pid).get('accounts') or {})
+        extra=dict(data.get(ident,{}))
         for key in ('note','position','mode','status'):
             if key in body:extra[key]=workbench.text(body[key],key,500)
         if extra.get('status') not in (None,'已启用','待确认','已拒绝','已暂停'):raise ValueError('账号状态不正确')
         if extra.get('mode') not in (None,'深拆','数据'):raise ValueError('拆法不正确')
-        if 'status' in body:monitor.set_enabled(db,ident,pid,body['status']=='已启用')
-        data=dict(prefs(db,pid).get('accounts') or {});data[ident]=extra;put_prefs(db,pid,accounts=data)
+        enabled = body['status']=='已启用' if 'status' in body else body.get('enabled')
+        with db:
+            if enabled is not None:
+                monitor.set_enabled(db,ident,pid,enabled,commit=False)
+            if 'name' in body:
+                db.execute('update monitored_creators set display_name=? where id=?',(name,ident))
+            if 'followers' in body:
+                db.execute('update monitored_creators set followers=? where id=?', (fans, ident))
+            if 'signature' in body:
+                db.execute('update monitored_creators set signature=? where id=?', (body['signature'].strip(), ident))
+            data[ident]=extra
+            put_prefs(db,pid,accounts=data)
         return dict(ok=True)
     raise ValueError('找不到这个功能')

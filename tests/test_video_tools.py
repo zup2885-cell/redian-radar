@@ -25,8 +25,8 @@ def report(db,pid,row,comments):
 class ToolsFlow(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
-        os.environ['BAOKUAN_DATA']=self.temp.name
-        self.radar=importlib.import_module('radar');self.radar.DATA=Path(self.temp.name)
+        self.radar=importlib.import_module('radar')
+        self.enterContext(patch.object(self.radar,'DATA',Path(self.temp.name)))
         self.api=importlib.import_module('studio_api');self.vb=importlib.import_module('video_breakdown')
         self.tools=importlib.import_module('video_tools');self.ev=importlib.import_module('evidence')
         self.db=self.radar.connect();self.api.init_schema(self.db)

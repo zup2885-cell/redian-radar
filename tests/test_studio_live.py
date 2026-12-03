@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 RUNTIME=Path(os.environ.get('BAOKUAN_TEST_RUNTIME') or Path(__file__).resolve().parents[1]/'runtime')
 sys.path.insert(0,str(RUNTIME))
@@ -15,15 +16,12 @@ sys.path.insert(0,str(RUNTIME))
 class LiveStudio(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp=tempfile.TemporaryDirectory()
-        os.environ['BAOKUAN_DATA']=cls.temp.name
+        root=Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         source=sqlite3.connect('file:/Users/m3air/Library/Application Support/BaokuanRadar/radar.sqlite3?mode=ro',uri=True)
-        target=sqlite3.connect(Path(cls.temp.name)/'radar.sqlite3');source.backup(target);target.close();source.close()
+        target=sqlite3.connect(root/'radar.sqlite3');source.backup(target);target.close();source.close()
         cls.radar=importlib.import_module('radar');cls.api=importlib.import_module('studio_api')
-        cls.db=cls.radar.connect();cls.api.init_schema(cls.db)
-
-    @classmethod
-    def tearDownClass(cls):cls.db.close();cls.temp.cleanup()
+        cls.enterClassContext(patch.object(cls.radar,'DATA',root))
+        cls.db=cls.radar.connect();cls.addClassCleanup(cls.db.close);cls.api.init_schema(cls.db)
 
     def test_01_real_metrics_and_comments(self):
         data=self.api.read(self.db,'/all',{}, {})
@@ -59,10 +57,12 @@ class LiveStudio(unittest.TestCase):
     def test_03_notes_goal_and_restart(self):
         day=self.radar.today()
         self.api.mutate(self.db,'/home',{'action':'goal','goal':5})
+        before={n['id'] for n in self.api.home(self.db,'legacy')['notes']}
         self.api.mutate(self.db,'/home',{'action':'add','day':day,'text':'隔离测试：试驾前核对车位','remind':True,'publish_time':'20:30'})
         reopened=self.radar.connect();home=self.api.home(reopened,'legacy');reopened.close()
         self.assertEqual(home['weekly_goal'],5)
-        note=next(n for n in home['notes'] if n['text'].startswith('隔离测试'))
+        note=next(n for n in home['notes'] if n['id'] not in before)
+        self.assertEqual(note['text'],'隔离测试：试驾前核对车位')
         self.api.mutate(self.db,'/home',{'action':'toggle','id':note['id']})
         self.assertEqual(next(n for n in self.api.home(self.db,'legacy')['notes'] if n['id']==note['id'])['done'],1)
         with self.assertRaises(ValueError):self.api.mutate(self.db,'/home',{'action':'goal','goal':0})
@@ -105,6 +105,8 @@ class LiveStudio(unittest.TestCase):
 
     def test_08_follower_snapshots_and_boundaries(self):
         from datetime import date,timedelta
+        # Exercise manual snapshots independently from any imported Excel data in the copied DB.
+        self.radar.put(self.db,'own_account:legacy',{})
         day=date.fromisoformat(self.radar.today())
         for gap,n in [(7,1000),(1,1100),(0,1120)]:self.api.mutate(self.db,'/account-snapshots',{'day':(day-timedelta(days=gap)).isoformat(),'fans':n})
         metrics=self.api.read(self.db,'/account-snapshots',{}, {})['metrics']
