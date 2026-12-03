@@ -554,13 +554,16 @@
   }
 
   async function openOwnAccountModal() {
+    const reqPid = S.all?.profile_id || '';
     openModal('<h2>我的账号数据同步与导入</h2><div class="muted">正在加载账号状态…</div>');
     try {
       const [ownRes, snapRes] = await Promise.all([
         api('/api/studio/own-account'),
         api('/api/studio/account-snapshots'),
       ]);
-      ownRes._profileId = S.all?.profile_id || '';
+      const curPid = S.all?.profile_id || '';
+      if (reqPid && curPid && reqPid !== curPid) return;
+      ownRes._profileId = reqPid || curPid;
       S.ownAccount = ownRes;
       S.accountSnapshots = snapRes;
       const acc = ownRes.account || {};

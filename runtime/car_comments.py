@@ -8,12 +8,23 @@ import radar
 import workbench
 
 
+def _ensure_profile_table(db):
+    db.execute('''create table if not exists car_comment_profile_reports(
+      profile_id text not null,video_id text not null,status text not null,
+      source_hash text not null default '',topics text not null default '[]',
+      sample_count integer not null default 0,ignored_count integer not null default 0,
+      vehicle_context text not null default '',updated_at text not null default '',
+      error text not null default '',next_attempt real not null default 0,
+      primary key(profile_id,video_id))''')
+
+
 def init_schema(db):
     db.execute('''create table if not exists car_comment_reports(
       video_id text primary key,status text not null,source_hash text not null default '',
       topics text not null default '[]',sample_count integer not null default 0,
       ignored_count integer not null default 0,vehicle_context text not null default '',
       updated_at text not null default '',error text not null default '',next_attempt real not null default 0)''')
+    _ensure_profile_table(db)
     db.execute('''create table if not exists car_comment_topic_links(
       profile_id text not null,video_id text not null,source_hash text not null,topic_index integer not null,
       topic_id text not null,primary key(profile_id,video_id,source_hash,topic_index))''')
@@ -39,13 +50,19 @@ def _resolve_pid(db, vid, pid=None):
     return owner[0] if owner else cur
 
 
+def _use_legacy_table(target_pid, automotive):
+    return target_pid == 'legacy' and automotive
+
+
 def material(db,vid,pid=None):
     import track_hot
     target_pid = _resolve_pid(db, vid, pid)
     automotive = track_hot.is_auto_profile(db, target_pid)
     row=db.execute('select desc,transcript,comments from videos where aweme_id=?',(vid,)).fetchone()
     if not row:raise ValueError('找不到原视频。')
-    saved=db.execute("select comments,comments_status from reference_evidence where video_id=? order by (profile_id=?) desc, comments_at desc limit 1",(vid,target_pid)).fetchone()
+    saved=db.execute("select comments,comments_status from reference_evidence where video_id=? and profile_id=? order by comments_at desc limit 1",(vid,target_pid)).fetchone()
+    if saved is None:
+        saved=db.execute("select comments,comments_status from reference_evidence where video_id=? order by comments_at desc limit 1",(vid,)).fetchone()
     comments=[];seen=set()
     for raw in json.loads(saved['comments'])[:200] if saved else []:
         cid=raw.get('id');text=raw.get('text')
@@ -56,18 +73,25 @@ def material(db,vid,pid=None):
         comments.append({'id':cid,'text':text.strip()[:1000],'likes':count(raw.get('likes')),'replies':count(raw.get('replies'))})
     doc={'rules_version':'car-questions-2','title':row['desc'] or '','transcript':(row['transcript'] or '')[:16000],
          'comments':comments,'platform_comments':row['comments'],'comments_status':saved['comments_status'] if saved else 'unknown'}
-    if not automotive:
-        doc['track_scope'] = 'general:' + target_pid
+    if not _use_legacy_table(target_pid, automotive):
+        doc['track_scope'] = ('auto:' if automotive else 'general:') + target_pid
     doc['hash']=hashlib.sha256(workbench.encode(doc).encode()).hexdigest()
     return doc
 
 
 def get(db,vid,pid=None):
-    row=db.execute('select * from car_comment_reports where video_id=?',(vid,)).fetchone()
+    import track_hot
+    _ensure_profile_table(db)
+    target_pid = _resolve_pid(db, vid, pid)
+    automotive = track_hot.is_auto_profile(db, target_pid)
+    if _use_legacy_table(target_pid, automotive):
+        row=db.execute('select * from car_comment_reports where video_id=?',(vid,)).fetchone()
+    else:
+        row=db.execute('select * from car_comment_profile_reports where profile_id=? and video_id=?',(target_pid,vid)).fetchone()
     if not row:return None
     doc=dict(row);doc['topics']=json.loads(doc['topics'])
     try:
-        if doc['source_hash']!=material(db,vid,pid=pid)['hash']:
+        if doc['source_hash']!=material(db,vid,pid=target_pid)['hash']:
             doc.update(status='stale',topics=[],error='评论已更新，等待重新整理。')
     except ValueError:doc.update(status='stale',topics=[])
     return doc
@@ -237,17 +261,26 @@ vehicle_context 只写车型名称，最多 40 字，不写价格、参数、配
     if result['topics'] and (classifier is None or verifier is not None):
         result=verify_groups(db,result,source,verifier,automotive)
     topics,used=validate(result,source,automotive)
-    db.execute('''insert into car_comment_reports(video_id,status,source_hash,topics,sample_count,ignored_count,vehicle_context,updated_at)
-      values(?,'done',?,?,?,?,?,?) on conflict(video_id) do update set status='done',source_hash=excluded.source_hash,
-      topics=excluded.topics,sample_count=excluded.sample_count,ignored_count=excluded.ignored_count,
-      vehicle_context=excluded.vehicle_context,updated_at=excluded.updated_at,error='',next_attempt=0''',
-      (vid,source['hash'],workbench.encode(topics),len(source['comments']),len(source['comments'])-used,result['vehicle_context'],workbench.stamp()))
+    _ensure_profile_table(db)
+    if _use_legacy_table(target_pid, automotive):
+        db.execute('''insert into car_comment_reports(video_id,status,source_hash,topics,sample_count,ignored_count,vehicle_context,updated_at)
+          values(?,'done',?,?,?,?,?,?) on conflict(video_id) do update set status='done',source_hash=excluded.source_hash,
+          topics=excluded.topics,sample_count=excluded.sample_count,ignored_count=excluded.ignored_count,
+          vehicle_context=excluded.vehicle_context,updated_at=excluded.updated_at,error='',next_attempt=0''',
+          (vid,source['hash'],workbench.encode(topics),len(source['comments']),len(source['comments'])-used,result['vehicle_context'],workbench.stamp()))
+    else:
+        db.execute('''insert into car_comment_profile_reports(profile_id,video_id,status,source_hash,topics,sample_count,ignored_count,vehicle_context,updated_at)
+          values(?,?,'done',?,?,?,?,?,?) on conflict(profile_id,video_id) do update set status='done',source_hash=excluded.source_hash,
+          topics=excluded.topics,sample_count=excluded.sample_count,ignored_count=excluded.ignored_count,
+          vehicle_context=excluded.vehicle_context,updated_at=excluded.updated_at,error='',next_attempt=0''',
+          (target_pid,vid,source['hash'],workbench.encode(topics),len(source['comments']),len(source['comments'])-used,result['vehicle_context'],workbench.stamp()))
     db.commit()
-    return get(db,vid)
+    return get(db,vid,pid=target_pid)
 
 
 def run_next(db):
     import creator_feed
+    import track_hot
     rows=db.execute(f'''select distinct m.video_id from ({creator_feed.TRACKED_VIDEO_IDS_ALL_SQL}) m
       join reference_evidence e on e.video_id=m.video_id
       left join videos v on v.aweme_id=m.video_id
@@ -255,15 +288,24 @@ def run_next(db):
     for row in rows:
         vid=row['video_id'];prior=get(db,vid)
         if prior and (prior['status']=='done' or prior['next_attempt']>time.time()):continue
+        target_pid=_resolve_pid(db,vid)
         try:
-            report=generate(db,vid)
+            report=generate(db,vid,pid=target_pid)
             return '已整理观众评论问题：'+str(len(report['topics']))+' 个有原评论依据的话题。'
         except Exception:
             # No unsourced fallback topics. Preserve data and expose the failed stage.
-            source=material(db,vid)
-            db.execute('''insert into car_comment_reports(video_id,status,source_hash,error,next_attempt,updated_at)
-              values(?,'failed',?,'评论整理未完成，原评论已保留。',?,?) on conflict(video_id) do update set
-              status='failed',source_hash=excluded.source_hash,error=excluded.error,next_attempt=excluded.next_attempt''',
-              (vid,source['hash'],time.time()+3600,workbench.stamp()));db.commit()
+            source=material(db,vid,pid=target_pid)
+            _ensure_profile_table(db)
+            if _use_legacy_table(target_pid, track_hot.is_auto_profile(db, target_pid)):
+                db.execute('''insert into car_comment_reports(video_id,status,source_hash,error,next_attempt,updated_at)
+                  values(?,'failed',?,'评论整理未完成，原评论已保留。',?,?) on conflict(video_id) do update set
+                  status='failed',source_hash=excluded.source_hash,error=excluded.error,next_attempt=excluded.next_attempt''',
+                  (vid,source['hash'],time.time()+3600,workbench.stamp()))
+            else:
+                db.execute('''insert into car_comment_profile_reports(profile_id,video_id,status,source_hash,error,next_attempt,updated_at)
+                  values(?,?,'failed',?,'评论整理未完成，原评论已保留。',?,?) on conflict(profile_id,video_id) do update set
+                  status='failed',source_hash=excluded.source_hash,error=excluded.error,next_attempt=excluded.next_attempt''',
+                  (target_pid,vid,source['hash'],time.time()+3600,workbench.stamp()))
+            db.commit()
             return '评论整理未完成，原评论已保留。'
     return None

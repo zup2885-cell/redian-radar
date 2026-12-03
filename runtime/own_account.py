@@ -77,7 +77,10 @@ def sync_public_profile(db, pid, reader=None):
         profile = {}
     followers = profile.get('followers')
     known_followers = type(followers) is int and 0 <= followers <= 9007199254740991
-    items_complete = result.get('complete') is not False and isinstance(result.get('items'), list)
+    raw_items = result.get('items')
+    items_complete = isinstance(raw_items, list) and (
+        result.get('complete') is True or (result.get('complete') is not False and len(raw_items) > 0)
+    )
     if not known_followers and not items_complete:
         raise ValueError('公开主页尚未读取完整，请稍后重试')
     recent = set()

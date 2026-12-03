@@ -191,7 +191,13 @@ def regenerate_for_profile(db, pid, model=None):
             raise ValueError('生成结果没有对应到唯一的来源条目')
         opening, angle = item['opening'].strip(), item['angle'].strip()
         bare_nums = lambda text: set(re.findall(r'\d+(?:\.\d+)?', text))
-        unit_nums = lambda text: {re.sub(r'\s+', '', m) for m in re.findall(r'\d+(?:\.\d+)?\s*(?:[万亿千百十%％]|倍|次|条|个|步|天|小时|分钟|秒|元|块|播放|赞|点赞|评论|收藏|转发|粉丝|完播)', text)}
+        unit_nums = lambda text: {
+            re.sub(r'\s+', '', m)
+            for m in re.findall(
+                r'\d+(?:\.\d+)?\s*(?:[万亿千百十]\s*(?:播放量|播放|完播率|完播|点赞|赞|评论|收藏|转发|粉丝|元|块|次|条|个|步|人)?|[%％]|倍|次|条|个|步|天|小时|分钟|秒|元|块|播放量|播放|完播率|完播|点赞|赞|评论|收藏|转发|粉丝)',
+                text,
+            )
+        }
         source_text = ' '.join(
             [str(by_id[ident].get(k) or '') for k in ('title', 'source_title', 'opening', 'angle')]
             + [str(q.get('text') or '') for q in (by_id[ident].get('verified_quotes') or [])]

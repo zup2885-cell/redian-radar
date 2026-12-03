@@ -416,22 +416,26 @@ class V211Features(unittest.TestCase):
         self.assertEqual(real_osa.returncode, 0)
         self.assertEqual(real_osa.stdout.strip(), '-probe')
 
-        # 2. P1 background JOB error propagation into /api/studio/grab
+        # 2. P1 background JOB error propagation into /api/studio/grab (including empty message)
         def fail_work():
             raise ValueError('背景搜索测试异常')
 
+        def silent_fail_work():
+            raise ValueError()
+
         with patch.object(self.server.radar, 'single') as single_ctx:
             single_ctx.return_value.__enter__.return_value = True
-            self.assertTrue(self.server.start_job('失败测试', fail_work, lock=True))
-            import time
-            for _ in range(50):
-                with self.server.JOB_LOCK:
-                    if self.server.JOB['name'] is None:
-                        snap = dict(self.server.JOB)
-                        break
-                time.sleep(0.02)
-        grab = self.api.read(self.db, '/grab', {}, snap)
-        self.assertIn('背景搜索测试异常', grab['error'])
+            for fn, expected_err in ((fail_work, '背景搜索测试异常'), (silent_fail_work, 'ValueError')):
+                self.assertTrue(self.server.start_job('失败测试', fn, lock=True))
+                import time
+                for _ in range(50):
+                    with self.server.JOB_LOCK:
+                        if self.server.JOB['name'] is None:
+                            snap = dict(self.server.JOB)
+                            break
+                    time.sleep(0.02)
+                grab = self.api.read(self.db, '/grab', {}, snap)
+                self.assertIn(expected_err, grab['error'])
 
         # 3. P1 own_account homepage rebind cleanup + incomplete public sync guard
         pid, persona = self.new_persona()
@@ -446,28 +450,44 @@ class V211Features(unittest.TestCase):
         rebound = self.account.binding(self.db, pid)
         self.assertNotIn('followers', rebound)
         self.assertNotIn('recent_7d_posts', rebound)
-        with patch.object(self.radar, 'account', return_value=dict(logged_in=True, status='ready')):
-            partial_reader = Mock(return_value=dict(ok=True, complete=False, profile=dict(followers=5200), items=[]))
-            self.account.sync_public_profile(self.db, pid, partial_reader)
-        partial_bound = self.account.binding(self.db, pid)
-        self.assertEqual(partial_bound['followers'], 5200)
-        self.assertNotIn('recent_7d_posts', partial_bound)
+        for partial_payload in (
+            dict(ok=True, complete=False, profile=dict(followers=5200), items=[]),
+            dict(ok=True, profile=dict(followers=5200), items=[]),
+        ):
+            with patch.object(self.radar, 'account', return_value=dict(logged_in=True, status='ready')):
+                self.account.sync_public_profile(self.db, pid, Mock(return_value=partial_payload))
+            partial_bound = self.account.binding(self.db, pid)
+            self.assertEqual(partial_bound['followers'], 5200)
+            self.assertNotIn('recent_7d_posts', partial_bound)
 
-        # 4. P1 regenerate_for_profile unit/metric guard ('2 步' != '2 万播放')
+        # 4. P1 regenerate_for_profile unit/metric guard ('2 步' / '2 万点赞' + '播放' -> cannot mint '2 万播放')
         epoch = int(self.radar.now().timestamp()) - 3600
-        vid = self.save_video(pid, index=9, title='2 步搞定 MacBook 字幕', likes=100, epoch=epoch, duration=90)
+        vid = self.save_video(pid, index=9, title='2 步搞定 MacBook 字幕，已获 2 万点赞，实测播放体验', likes=100, epoch=epoch, duration=90)
         cid = self.monitor.add_creator(self.db, dict(profile_id=pid, url='https://www.douyin.com/user/MS4wLjABShared'))['id']
         self.db.execute('insert into monitored_videos(creator_id,video_id,first_seen,published_epoch,state) values(?,?,?,?,?)',
                         (cid, vid, epoch, epoch, 'done'))
-        # 5. P1 shared video in both legacy & active non-auto IP must respect active non-auto IP
+        # 5. P1 shared video between legacy & non-auto IP keeps both reports isolated and valid simultaneously
         self.db.execute('insert or ignore into research_refs(profile_id,video_id,added_at,updated_at) values(?,?,?,?)',
                         ('legacy', vid, self.workbench.stamp(), self.workbench.stamp()))
+        legacy_cmts = [dict(id='20001', text='后排空间和续航怎么样？', likes=10, replies=0)]
+        self.db.execute('''insert into reference_evidence(profile_id,video_id,status,comments,comments_status,comments_at,updated_at,requested_at)
+            values('legacy',?,'materials',?,'sample',?,?,0)''',
+            (vid, json.dumps(legacy_cmts), self.workbench.stamp(), self.workbench.stamp()))
         self.db.commit()
         self.save_comments(pid, vid)
+        legacy_rep = self.comments.generate(self.db, vid, classifier=lambda _: dict(vehicle_context='空间续航', topics=[
+            dict(question='后排空间和续航怎么样', comment_ids=['20001'], shoot='展示后排空间与续航测试', opening='看看后排空间和续航')
+        ]), pid='legacy')
+        self.assertEqual(legacy_rep['status'], 'done')
+        # Switch current back to legacy, then generate specifically for non-auto pid
+        self.api.mutate(self.db, '/ips/current', {'id': 'legacy'})
         rep = self.comments.generate(self.db, vid, classifier=lambda _: dict(vehicle_context='字幕与模板工具', topics=[
             dict(question='MacBook上字幕工具与模板资源怎么安装下载', comment_ids=['10001', '10002'], shoot='录屏演示安装与模板使用', opening='2步教你搞定字幕与模板工具')
-        ]))
-        self.assertEqual(len(rep['topics']), 1)
+        ]), pid=pid)
+        self.assertEqual(rep['status'], 'done')
+        self.assertEqual(self.comments.get(self.db, vid, pid='legacy')['status'], 'done')
+        self.assertEqual(self.comments.get(self.db, vid, pid=pid)['status'], 'done')
+        self.api.mutate(self.db, '/ips/current', {'id': pid})
         self.feed.configure(self.db, pid, dict(field='AI效率工具', audience=persona['目标受众'], keywords=['MacBook'], source_ids=[vid]),
                             self.api.library(self.db, pid))
         rec_item = self.api.read(self.db, '/recommendations', {}, {})['items'][0]

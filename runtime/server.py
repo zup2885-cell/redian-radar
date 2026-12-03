@@ -60,7 +60,7 @@ def start_job(name,work,lock=True,on_skip=None):
                         err=result
             else:result=work() or '完成'  # tick 自己持锁
         except Exception as error:
-            err=str(error)[:200]
+            err=str(error).strip()[:200] or type(error).__name__
             result='出错：'+err
         with JOB_LOCK:JOB.update(result=result,error=err,name=None)
     threading.Thread(target=run,daemon=True).start()
