@@ -25,6 +25,7 @@ ALLOWED_MEDIA_EXTS = {
     '.mp3', '.m4a', '.wav', '.aac', '.flac',
 }
 MAX_MEDIA_BYTES = 300 * 1024 * 1024  # 300 MB
+FAKE_IP_NET = ipaddress.ip_network('198.18.0.0/15')
 DOUYIN_REDIRECT_HOSTS = (
     'v.douyin.com', 'douyin.com', 'www.douyin.com',
     'iesdouyin.com', 'www.iesdouyin.com', 'm.douyin.com',
@@ -39,6 +40,7 @@ SOURCE_LABELS = {
     'manual_link': '手动链接',
     'local_media': '本地视频',
     'track_hot': '赛道热点',
+    'lowfan': '低粉爆款',
 }
 TRANSCRIPT_SOURCE_LABELS = {
     'whisper': '本机语音转写',
@@ -82,6 +84,12 @@ def init_schema(db):
         video_id text not null,
         last_error text not null default '',
         updated_at text not null,
+        primary key(profile_id, video_id)
+      );
+      create table if not exists breakdown_picks(
+        profile_id text not null,
+        video_id text not null,
+        created_at text not null,
         primary key(profile_id, video_id)
       );
     ''')
@@ -302,7 +310,10 @@ def _allowed_douyin_url(url):
         return False
     try:
         infos = socket.getaddrinfo(host, 443 if parsed.scheme == 'https' else 80, type=socket.SOCK_STREAM)
-        return bool(infos) and all(ipaddress.ip_address(a[4][0]).is_global for a in infos)
+        return bool(infos) and all(
+            (ip.is_global or (ip.version == 4 and ip in FAKE_IP_NET))
+            for ip in (ipaddress.ip_address(a[4][0].split('%')[0]) for a in infos)
+        )
     except (OSError, ValueError):
         return False
 
@@ -347,7 +358,12 @@ def _is_member_video(db, pid, vid):
     import creator_feed
     if creator_feed.is_tracked_video(db, pid, vid):
         return True
-    return bool(db.execute('select 1 from breakdown_items where profile_id=? and video_id=?', (pid, vid)).fetchone())
+    if db.execute('select 1 from breakdown_items where profile_id=? and video_id=?', (pid, vid)).fetchone():
+        return True
+    try:
+        return bool(db.execute('select 1 from breakdown_picks where profile_id=? and video_id=?', (pid, vid)).fetchone())
+    except Exception:
+        return False
 
 
 def import_links(db, pid, raw_text, title='', author='', source_kind='manual_link', resolver=None):
@@ -399,13 +415,22 @@ def import_links(db, pid, raw_text, title='', author='', source_kind='manual_lin
             (pid, vid, moment, moment),
         )
         tracked = creator_feed.is_tracked_video(db, pid, vid)
-        if not tracked:
+        if tracked:
+            db.execute(
+                '''insert or replace into breakdown_picks(profile_id,video_id,created_at) values(?,?,?)''',
+                (pid, vid, moment),
+            )
+        else:
             label = SOURCE_LABELS.get(source_kind, '手动链接')
             db.execute(
                 '''insert into breakdown_items(profile_id,video_id,source_kind,source_label,file_name,created_at,updated_at)
                    values(?,?,?,?,'',?,?)
                    on conflict(profile_id,video_id) do update set updated_at=excluded.updated_at''',
                 (pid, vid, source_kind, label, moment, moment),
+            )
+            db.execute(
+                '''insert or replace into breakdown_picks(profile_id,video_id,created_at) values(?,?,?)''',
+                (pid, vid, moment),
             )
         imported.append({'id': vid, 'tracked': tracked})
     db.commit()
@@ -721,9 +746,119 @@ def remove_item(db, pid, vid):
         raise ValueError('这是已关注对标博主的作品，请在「对标分析」里管理博主。')
     changed = db.execute('delete from breakdown_items where profile_id=? and video_id=?', (pid, vid)).rowcount
     db.execute('delete from breakdown_item_state where profile_id=? and video_id=?', (pid, vid))
+    try:
+        db.execute('delete from breakdown_picks where profile_id=? and video_id=?', (pid, vid))
+    except Exception:
+        pass
     db.commit()
     if not changed:
         raise ValueError('找不到这条临时拆解记录。')
+    return {'video_id': vid}
+
+
+def pick_videos(db, pid, video_ids):
+    """Explicitly select 1..20 videos (from creators, lowfan search, or DB) into the breakdown workbench."""
+    import creator_feed
+    workbench.profile(db, pid)
+    init_schema(db)
+    if isinstance(video_ids, str):
+        raw_ids = [video_ids]
+    elif isinstance(video_ids, list):
+        raw_ids = video_ids
+    else:
+        raise ValueError('请先勾选至少一条视频。')
+    clean_ids = []
+    for x in raw_ids:
+        if isinstance(x, str) and x.strip():
+            s = workbench.text(x.strip(), '视频编号', 80, True)
+            if s not in clean_ids:
+                clean_ids.append(s)
+    if not clean_ids:
+        raise ValueError('请先勾选至少一条视频。')
+    if len(clean_ids) > 20:
+        raise ValueError('一次最多选入 20 条视频。')
+
+    moment = workbench.stamp()
+    for vid in clean_ids:
+        v_row = db.execute('select * from videos where aweme_id=?', (vid,)).fetchone()
+        if not v_row:
+            found = None
+            for sr in db.execute('select items_json, fetched_at from survey_search_cache where profile_id=? order by fetched_at desc limit 24', (pid,)):
+                try:
+                    arr = json.loads(sr['items_json'] or '[]')
+                except (ValueError, TypeError):
+                    continue
+                hit = next((it for it in arr if isinstance(it, dict) and str(it.get('aweme_id') or it.get('id') or '') == vid), None)
+                if hit:
+                    found = dict(hit)
+                    break
+            if not found:
+                tr = db.execute('select document, observed_at from track_video_results where profile_id=? and video_id=? order by observed_at desc limit 1', (pid, vid)).fetchone()
+                if tr:
+                    try:
+                        found = json.loads(tr['document'] or '{}')
+                    except (ValueError, TypeError):
+                        found = None
+            if not found or not isinstance(found, dict):
+                raise ValueError(f'找不到选中的视频记录（{vid}）。')
+            db.execute(
+                """insert or ignore into videos(aweme_id,day,keyword,url,desc,author,followers,likes,comments,favorites,shares,published_at,cover,play_url,duration,platform,status,created_at,updated_at)
+                   values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'douyin','imported',?,?)""",
+                (
+                    vid, radar.today(), str(found.get('keyword') or '低粉爆款'),
+                    str(found.get('url') or f'https://www.douyin.com/video/{vid}'),
+                    str(found.get('title') or found.get('desc') or f'视频 {vid[-6:]}'),
+                    str(found.get('author') or ''), found.get('followers'),
+                    found.get('likes'), found.get('comments') or found.get('comments_count'),
+                    found.get('favorites'), found.get('shares'),
+                    str(found.get('published_at') or ''), str(found.get('cover') or ''),
+                    str(found.get('play_url') or ''), found.get('duration'), moment, moment,
+                ),
+            )
+            db.execute(
+                '''insert or ignore into research_refs(profile_id,video_id,role,judgement,selected,origin,added_at,updated_at)
+                   values(?,?,'unassigned','',0,'低粉爆款选入',?,?)''',
+                (pid, vid, moment, moment),
+            )
+        tracked = creator_feed.is_tracked_video(db, pid, vid)
+        if not tracked:
+            db.execute(
+                '''insert into breakdown_items(profile_id,video_id,source_kind,source_label,file_name,created_at,updated_at)
+                   values(?,?,'lowfan','低粉爆款','',?,?)
+                   on conflict(profile_id,video_id) do update set updated_at=excluded.updated_at''',
+                (pid, vid, moment, moment),
+            )
+        db.execute(
+            '''insert into breakdown_picks(profile_id,video_id,created_at) values(?,?,?)
+               on conflict(profile_id,video_id) do update set created_at=excluded.created_at''',
+            (pid, vid, moment),
+        )
+    db.commit()
+    import video_tools
+    if video_tools.enabled(db):
+        for vid in clean_ids:
+            video_tools.enqueue(db, pid, vid, retry=True)
+    return {'picked': clean_ids, 'count': len(clean_ids), 'first_id': clean_ids[0]}
+
+
+def unpick_video(db, pid, vid):
+    """Remove any video (tracked or standalone) from the breakdown workbench without deleting source data."""
+    import creator_feed
+    workbench.profile(db, pid)
+    init_schema(db)
+    vid = workbench.text(vid, '视频编号', 80, True)
+    db.execute('delete from breakdown_picks where profile_id=? and video_id=?', (pid, vid))
+    db.execute('delete from breakdown_item_state where profile_id=? and video_id=?', (pid, vid))
+    if not creator_feed.is_tracked_video(db, pid, vid):
+        db.execute('delete from breakdown_items where profile_id=? and video_id=?', (pid, vid))
+    try:
+        db.execute(
+            "update video_tool_jobs set status='cancelled',phase='已移出拆解台' where profile_id=? and video_id=? and status in ('queued','retry')",
+            (pid, vid),
+        )
+    except Exception:
+        pass
+    db.commit()
     return {'video_id': vid}
 
 
@@ -893,6 +1028,18 @@ def _build_ideas(db, pid, v, links):
             'topic_index': None,
         })
 
+    import viral_prob
+    persona = workbench.persona(db, pid)
+    likes_val = v.get('like') or v.get('likes') or 0
+    base_score = 76 if (isinstance(likes_val, (int, float)) and likes_val >= 5000) else 69
+    for item in ideas:
+        sc = viral_prob.score_topic_suggestion(
+            f"{item['title']} {item.get('angle') or ''}",
+            base_prob=base_score + (4 if item['kind'] == 'comment' else 0),
+            persona=persona,
+            source_label=item.get('source_label') or '拆解延伸',
+        )
+        item.update(sc)
     return ideas
 
 
@@ -1039,9 +1186,21 @@ def build(db, pid, tracked_videos):
         ))
 
     combined.sort(key=lambda x: (latest.parse_epoch(x.get('sort_at') or '') or 0.0, x.get('sort_at') or ''), reverse=True)
+    try:
+        picked_map = {
+            r['video_id']: r['created_at']
+            for r in db.execute('select video_id, created_at from breakdown_picks where profile_id=?', (pid,))
+        }
+    except Exception:
+        picked_map = {}
+    for x in combined:
+        is_picked = bool(x['id'] in picked_map or x['source_kind'] != 'creator')
+        x['picked'] = is_picked
+        x['picked_at'] = picked_map.get(x['id']) or (x.get('sort_at') or '' if x['source_kind'] != 'creator' else '')
 
     counts = {
         'total': len(combined),
+        'picked': sum(1 for x in combined if x.get('picked')),
         'ready': sum(1 for x in combined if x['status_key'] == 'ready'),
         'stale': sum(1 for x in combined if x['status_key'] == 'stale'),
         'needs_analyze': sum(1 for x in combined if x['status_key'] == 'needs_analyze'),
@@ -1066,5 +1225,6 @@ def build(db, pid, tracked_videos):
             'max_media_mb': MAX_MEDIA_BYTES // (1024 * 1024),
         },
         'counts': counts,
+        'picked_ids': [x['id'] for x in combined if x.get('picked')],
         'items': combined,
     }

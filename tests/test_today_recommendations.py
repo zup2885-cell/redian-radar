@@ -60,7 +60,10 @@ class Integration(unittest.TestCase):
     def setUpClass(cls):
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.path = root / 'radar.sqlite3'
-        with sqlite3.connect('file:/Users/m3air/Library/Application Support/BaokuanRadar/radar.sqlite3?mode=ro', uri=True) as source:
+        prod_db = Path.home() / 'Library/Application Support/BaokuanRadar/radar.sqlite3'
+        if not prod_db.is_file():
+            raise unittest.SkipTest('未找到本机快照库')
+        with sqlite3.connect(prod_db.as_uri() + '?mode=ro', uri=True) as source:
             with sqlite3.connect(cls.path) as target:
                 source.backup(target)
         cls.radar = importlib.import_module('radar')

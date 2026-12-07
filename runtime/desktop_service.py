@@ -13,7 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent
 PORT = 8777
 URL = f'http://127.0.0.1:{PORT}'
-VERSION = '2.11.0'
+VERSION = '2.14.0'
 
 
 def read_json(path):
@@ -105,13 +105,13 @@ def stop_idle_old_service(info):
 
 def main():
     if not (ROOT / 'server.py').is_file() or not (ROOT / 'ui/studio.html').is_file():
-        raise RuntimeError('爆款雷达的页面文件不完整，请把完整 App 放回桌面后再打开。')
+        raise RuntimeError('热点雷达的页面文件不完整，请把完整 App 放回桌面后再打开。')
     info = read_json('/api/health') or {}
     if health():
         print(URL)
         return
     if port_in_use() and not stop_idle_old_service(info):
-        raise RuntimeError('本机 8777 端口被其他程序占用，无法启动爆款雷达。')
+        raise RuntimeError('本机 8777 端口被其他程序占用，无法启动热点雷达。')
     data = Path.home() / 'Library/Application Support/BaokuanRadar'
     logs = data / 'logs'
     logs.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -129,9 +129,9 @@ def main():
             print(URL)
             return
         if task.poll() is not None:
-            raise RuntimeError('本机服务没有启动成功，请查看爆款雷达的 workbench-server.log。')
+            raise RuntimeError('本机服务没有启动成功，请查看热点雷达的 workbench-server.log。')
         time.sleep(.2)
-    raise RuntimeError('本机服务启动超时，可以重新打开爆款雷达。')
+    raise RuntimeError('本机服务启动超时，可以重新打开热点雷达。')
 
 
 if __name__ == '__main__':

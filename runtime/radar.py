@@ -1,4 +1,4 @@
-"""爆款雷达：抓热榜 → 筛选模型挑关键词 → 小号搜索 → 挑小号爆款 → 转文字 → 分析模型拆文案 → 收藏库。
+"""热点雷达：抓热榜 → 筛选模型挑关键词 → 小号搜索 → 挑小号爆款 → 转文字 → 分析模型拆文案 → 收藏库。
 
 用法：python3 radar.py tick | hot | status | import-saved
 每次 tick 每个平台最多搜索一个关键词、合计处理几条视频，由 launchd 每 30 分钟调用一次，节奏慢一点以免触发风控。
@@ -66,8 +66,8 @@ DEFAULTS={
     'auto':True,
 }
 MESSAGES={
-    'NEED_LOGIN':'小号需要扫码登录。打开爆款雷达，在「设置」里点「扫码登录小号」。',
-    'PLATFORM_BLOCKED':'抖音弹出了验证，搜索已暂停。打开爆款雷达，在「设置」里点「打开验证窗口」，本人完成验证。',
+    'NEED_LOGIN':'小号需要扫码登录。打开热点雷达，在「设置」里点「扫码登录小号」。',
+    'PLATFORM_BLOCKED':'抖音弹出了验证，搜索已暂停。打开热点雷达，在「设置」里点「打开验证窗口」，本人完成验证。',
     'RATE_LIMITED':'抖音暂时限流，搜索暂停 24 小时。',
     'TIMEOUT':'抖音搜索超时，下一轮会再试。',
     'UPSTREAM_BROKEN':'抖音页面读取失败，可能是网页改版，下一轮会再试。',
@@ -203,7 +203,7 @@ def log(db,message,level='info'):
 
 
 def notify(message):
-    script='display notification '+json.dumps(message,ensure_ascii=False)+' with title "爆款雷达"'
+    script='display notification '+json.dumps(message,ensure_ascii=False)+' with title "热点雷达"'
     try:subprocess.run(['osascript','-e',script],capture_output=True,timeout=10)
     except (OSError,subprocess.TimeoutExpired):pass  # 通知失败不应中断采集和拆解
 
@@ -824,7 +824,7 @@ def run_tick(db,force=False):
     failed=db.execute("select count(*) from videos where day=? and status='failed'",(day,)).fetchone()[0]
     picked=all(setting(db,'keywords_picked_day' if p=='douyin' else p+'_keywords_picked_day')==day for p in ('douyin','bilibili','youtube') if s[p+'_enabled'])
     if not left_kw and not left and picked and setting(db,'done_notified')!=day:
-        put(db,'done_notified',day);notify(f'今天的爆款整理结束：完成 {done} 条，失败 {failed} 条，打开爆款雷达查看。')
+        put(db,'done_notified',day);notify(f'今天的爆款整理结束：完成 {done} 条，失败 {failed} 条，打开热点雷达查看。')
     return '；'.join(notes) or '没有要做的'
 
 

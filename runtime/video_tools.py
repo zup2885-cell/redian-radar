@@ -138,11 +138,13 @@ def enqueue(db, pid, vid, retry=False):
 
 def queue_all(db):
     if not enabled(db): return
-    import creator_feed
-    rows = [dict(r) for r in db.execute('select profile_id,video_id from breakdown_items')]
-    for profile in db.execute('select id from research_profiles'):
-        active={r[0] for r in db.execute('select id from monitored_creators where profile_id=? and enabled=1',(profile[0],))}
-        rows.extend({'profile_id':profile[0],'video_id':r['video_id']} for r in creator_feed.tracked_rows(db,profile[0]) if r['creator_id'] in active)
+    import video_breakdown
+    video_breakdown.init_schema(db)
+    rows = [
+        dict(r) for r in db.execute(
+            'select profile_id,video_id from breakdown_items union select profile_id,video_id from breakdown_picks'
+        )
+    ]
     for row in rows:
         enqueue(db, row['profile_id'], row['video_id'])
     # A user-supplied transcript wakes a previously blocked job without doing another public read.

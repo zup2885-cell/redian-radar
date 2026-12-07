@@ -1,4 +1,4 @@
-"""爆款雷达本机界面：只监听 127.0.0.1:8777。"""
+"""热点雷达本机界面：只监听 127.0.0.1:8777。"""
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from contextlib import closing
 import json
@@ -32,13 +32,14 @@ import own_account
 import today_recommendations
 
 UI=Path(__file__).resolve().parent/'ui'
-VERSION='2.11.0'
+VERSION='2.14.0'
 ASSET_TYPES={'.html':'text/html', '.css':'text/css', '.js':'application/javascript',
              '.woff2':'font/woff2', '.ttf':'font/ttf', '.svg':'image/svg+xml',
              '.png':'image/png', '.json':'application/json'}
 PORT=int(os.environ.get('BAOKUAN_PORT','8777'))
 JOB={'name':None,'started':0,'result':'','error':''}
 JOB_LOCK=threading.Lock()
+PAUSE_AUTO_UNTIL=time.time()+45
 
 
 def start_job(name,work,lock=True,on_skip=None):
@@ -47,17 +48,24 @@ def start_job(name,work,lock=True,on_skip=None):
         JOB.update(name=name,started=time.time(),result='',error='')
     def run():
         err=''
+        result=''
         try:
             if lock:
-                with radar.single('tick') as ok:
-                    if ok:
-                        result=work() or '完成'
-                    else:
-                        if on_skip:
-                            try:on_skip()
-                            except Exception:pass
-                        result='上一轮还没跑完，请稍后再试'
-                        err=result
+                acquired=False
+                attempts=15 if name!='自动整理视频资料与拆解' else 1
+                for idx in range(attempts):
+                    with radar.single('tick') as ok:
+                        if ok:
+                            acquired=True
+                            result=work() or '完成'
+                            break
+                    if idx<attempts-1:time.sleep(1)
+                if not acquired:
+                    if on_skip:
+                        try:on_skip()
+                        except Exception:pass
+                    result='上一轮还没跑完，请稍后再试'
+                    err=result
             else:result=work() or '完成'  # tick 自己持锁
         except Exception as error:
             err=str(error).strip()[:200] or type(error).__name__
@@ -67,9 +75,26 @@ def start_job(name,work,lock=True,on_skip=None):
     return True
 
 
+def start_interactive_job(name,work):
+    global PAUSE_AUTO_UNTIL
+    PAUSE_AUTO_UNTIL=time.time()+120
+    with JOB_LOCK:
+        current_name=JOB['name']
+    if current_name!='自动整理视频资料与拆解':
+        return start_job(name,work)
+    PAUSE_AUTO_UNTIL=time.time()+300
+    def queued():
+        deadline=time.time()+360
+        while time.time()<deadline:
+            if start_job(name,work):return
+            time.sleep(1)
+    threading.Thread(target=queued,daemon=True).start()
+    return True
+
+
 def _send_macos_notification(text):
     result = subprocess.run(['/usr/bin/osascript', '-e',
-        'on run argv\ndisplay notification (item 1 of argv) with title "爆款雷达 · 今日提醒"\nend run',
+        'on run argv\ndisplay notification (item 1 of argv) with title "热点雷达 · 今日提醒"\nend run',
         '--', text], timeout=5, check=False)
     return result.returncode == 0
 
@@ -105,6 +130,9 @@ def collection_worker():
             with closing(radar.connect()) as db:
                 if os.environ.get('BAOKUAN_DISABLE_NOTIFICATIONS') != '1':
                     check_due_notifications(db)
+                if time.time()<PAUSE_AUTO_UNTIL:
+                    threading.Event().wait(10)
+                    continue
                 video_tools.queue_all(db)
                 if video_tools.pending(db):
                     def pipeline_work():
@@ -128,7 +156,11 @@ def collection_worker():
                             with closing(radar.connect()) as connection:return latest.refresh_due(connection)
                         start_job('检查对标博主更新',refresh_latest)
                 pending=db.execute("select 1 from collection_jobs where status in ('queued','partial','waiting_connection') and next_attempt<=? limit 1",(time.time(),)).fetchone()
-                analyze_ready=db.execute("select 1 from reference_evidence e join videos v on v.aweme_id=e.video_id where e.status='materials' and trim(coalesce(v.transcript,''))!='' limit 1").fetchone()
+                analyze_ready=db.execute("""select 1 from reference_evidence e join videos v on v.aweme_id=e.video_id
+                    where e.status='materials' and trim(coalesce(v.transcript,''))!=''
+                      and (exists(select 1 from breakdown_items b where b.profile_id=e.profile_id and b.video_id=e.video_id)
+                        or exists(select 1 from breakdown_picks p where p.profile_id=e.profile_id and p.video_id=e.video_id))
+                    limit 1""").fetchone()
                 if analyze_ready and turn%3==2:
                     def analyze():
                         with closing(radar.connect()) as connection:return evidence.analyze_collected(connection)
@@ -317,7 +349,7 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, RuntimeError, ValueError):
                 pass
             if url.path in aliases:
-                return self.send('<h1>页面文件暂时无法读取，请重新打开爆款雷达</h1>'.encode(),
+                return self.send('<h1>页面文件暂时无法读取，请重新打开热点雷达</h1>'.encode(),
                                  503, 'text/html; charset=utf-8')
             return self.send({'error':'找不到这个地址'},404)
         try:
@@ -546,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_api(self,db,path,data):
         if path.startswith('/api/studio/'):
+            global PAUSE_AUTO_UNTIL
+            PAUSE_AUTO_UNTIL=time.time()+90
             route=path[len('/api/studio'):]
             method=data.pop('_method','POST')
             if method not in ('POST','PATCH','DELETE'):raise ValueError('请求方法不正确')
@@ -609,13 +643,14 @@ class Handler(BaseHTTPRequestHandler):
                 def refresh():
                     messages=[]
                     with closing(radar.connect()) as connection:
-                        for creator in monitor.creators(connection,pid):
-                            if not creator['enabled']:continue
-                            try:messages.append(latest.refresh_creator(connection,creator['id']))
-                            except ValueError as exc:messages.append(creator['display_name']+'：'+str(exc))
+                        enabled_rows=[c for c in monitor.creators(connection,pid) if c['enabled']]
+                        for idx,creator in enumerate(enabled_rows):
+                            if idx>0:time.sleep(2)
+                            try:messages.append(latest.refresh_creator(connection,creator['id'],manual=True))
+                            except ValueError as exc:messages.append((creator['display_name'] or '对标博主')+'：'+str(exc))
                         radar.put(connection,'studio_last_refresh',workbench.stamp())
                     return '；'.join(messages) or '请先添加并启用一个对标博主。'
-                accepted=start_job('检查对标博主更新',refresh)
+                accepted=start_interactive_job('检查对标博主更新',refresh)
                 return self.send({'ok':accepted,'running':accepted,'error':'' if accepted else '正在处理其他任务，请稍后再试'},202 if accepted else 409)
             if route in ('/breakdown','/breakdown/import-link'):
                 result=video_breakdown.import_links(
@@ -628,6 +663,21 @@ class Handler(BaseHTTPRequestHandler):
                             return video_tools.run_next(connection,interactive=True,video_id=first,profile_id=pid)
                     result['auto_processing']=start_job('读取新提交的视频并拆解',imported_work)
                 return self.send({**result,'ok':True,'video_breakdown':video_breakdown.build(db,pid,studio_api.library(db,pid))})
+            if route=='/breakdown/pick':
+                raw_ids=data.get('video_ids') or ([data['video_id']] if data.get('video_id') else [])
+                res=video_breakdown.pick_videos(db,pid,raw_ids)
+                running=False
+                if data.get('auto_start',True) and video_tools.enabled(db):
+                    first=res['first_id']
+                    def picked_work():
+                        with closing(radar.connect()) as connection:
+                            return video_tools.run_next(connection,interactive=True,video_id=first,profile_id=pid)
+                    running=start_interactive_job('拆解选中的视频',picked_work)
+                return self.send({**res,'ok':True,'running':running,'video_breakdown':video_breakdown.build(db,pid,studio_api.library(db,pid))})
+            if route=='/breakdown/unpick':
+                vid=workbench.text(data.get('video_id'),'视频编号',80,True)
+                video_breakdown.unpick_video(db,pid,vid)
+                return self.send({'ok':True,'video_id':vid,'video_breakdown':video_breakdown.build(db,pid,studio_api.library(db,pid))})
             if route=='/breakdown/analyze':
                 vid=workbench.text(data.get('video_id'),'视频编号',80,True)
                 video_breakdown.assert_can_analyze(db,pid,vid)
@@ -688,6 +738,107 @@ class Handler(BaseHTTPRequestHandler):
             if route=='/research/pause':
                 import studio_research
                 return self.send({'ok':True,'run':studio_research.pause(db,pid,data.get('paused'))})
+            if route=='/survey/estimate':
+                import topic_survey
+                return self.send(topic_survey.estimate(db,pid,data.get('kind','radar'),data))
+            if route=='/survey/radar/run':
+                import topic_survey
+                payload=dict(data)
+                def radar_work():
+                    with closing(radar.connect()) as connection:
+                        rep=topic_survey.run_radar(connection,pid,payload)
+                        return f"已生成「{rep['title']}」（{rep['meta'].get('sample_count',0)} 条样本）"
+                accepted=start_job('赛道同质化雷达分析',radar_work)
+                return self.send({'ok':accepted,'running':accepted,'name':'赛道同质化雷达分析'},202 if accepted else 409)
+            if route=='/survey/pulse/run':
+                import topic_survey
+                payload=dict(data)
+                def pulse_work():
+                    with closing(radar.connect()) as connection:
+                        rep=topic_survey.run_pulse(connection,pid,payload)
+                        return f"已生成「{rep['title']}」"
+                accepted=start_job('大盘风向归纳',pulse_work)
+                return self.send({'ok':accepted,'running':accepted,'name':'大盘风向归纳'},202 if accepted else 409)
+            if route=='/survey/bench/run':
+                import topic_survey
+                payload=dict(data)
+                def bench_work():
+                    with closing(radar.connect()) as connection:
+                        rep=topic_survey.run_bench(connection,pid,payload)
+                        return f"已生成「{rep['title']}」"
+                accepted=start_job('多片横向对标分析',bench_work)
+                return self.send({'ok':accepted,'running':accepted,'name':'多片横向对标分析'},202 if accepted else 409)
+            if route=='/survey/report/delete':
+                import topic_survey
+                rid=workbench.text(data.get('id'),'报告编号',64,True)
+                topic_survey.delete_report(db,pid,rid)
+                return self.send(dict(ok=True,**topic_survey.state(db,pid)))
+            if route=='/lowfan/search':
+                import topic_survey
+                query=workbench.text(data.get('query'),'搜索词',60,True)
+                payload=dict(data,query=query)
+                workbench.track_auth_guard(db)
+                def lowfan_work():
+                    with closing(radar.connect()) as connection:
+                        res=topic_survey.search_lowfan(connection,pid,payload)
+                        return res['message']
+                accepted=start_interactive_job(f'挖掘「{query}」低粉爆款',lowfan_work)
+                return self.send({'ok':accepted,'running':accepted,'name':'低粉爆款挖掘'},202 if accepted else 409)
+            if route=='/comments/fetch':
+                import topic_survey
+                payload=dict(data)
+                if 'use_ai' not in payload:
+                    payload['use_ai']=False
+                manual=str(payload.get('manual_comments') or '').strip()
+                res=None
+                if manual and not payload['use_ai']:
+                    res=topic_survey.mine_comments(db,pid,payload)
+                else:
+                    acquired=False
+                    for idx in range(20):
+                        with radar.single('tick') as ok:
+                            if ok:
+                                acquired=True
+                                res=topic_survey.mine_comments(db,pid,payload)
+                                break
+                        if idx<19:time.sleep(1)
+                    if not acquired:
+                        raise ValueError('后台正在访问抖音，请等几秒再试')
+                vid=str(payload.get('video_id') or (res.get('report') or {}).get('query_key') or '')
+                return self.send(dict(ok=True,**topic_survey.video_comments_panel(db,pid,vid)))
+            if route=='/comments/mine':
+                import topic_survey
+                payload=dict(data)
+                manual=str(payload.get('manual_comments') or '').strip()
+                use_ai=payload.get('use_ai',True) is not False
+                if manual and not use_ai:
+                    return self.send(topic_survey.mine_comments(db,pid,payload))
+                def comments_work():
+                    with closing(radar.connect()) as connection:
+                        res=topic_survey.mine_comments(connection,pid,payload)
+                        return f"已提炼「{res['report']['title']}」"
+                accepted=start_job('评论区痛点挖选题',comments_work)
+                return self.send({'ok':accepted,'running':accepted,'name':'评论区痛点挖选题'},202 if accepted else 409)
+            if route=='/accounts' and method=='POST':
+                res=studio_api.mutate(db,route,data,method)
+                cid=res['id']
+                def sync_new_creator():
+                    with closing(radar.connect()) as connection:
+                        try:return latest.refresh_creator(connection,cid,manual=True)
+                        finally:radar.put(connection,'studio_last_refresh',workbench.stamp())
+                res['auto_syncing']=start_interactive_job('同步新添加的对标博主',sync_new_creator)
+                return self.send(res)
+            if route=='/accounts/refresh' and method=='POST':
+                cid=workbench.text(data.get('id'),'博主编号',64,True)
+                row=monitor.creator(db,cid,pid)
+                def sync_one_creator():
+                    with closing(radar.connect()) as connection:
+                        try:
+                            msg=latest.refresh_creator(connection,cid,manual=True)
+                            return (row['display_name']+'：'+msg) if row['display_name'] else msg
+                        finally:radar.put(connection,'studio_last_refresh',workbench.stamp())
+                accepted=start_interactive_job(f"同步{row['display_name'] or '对标博主'}",sync_one_creator)
+                return self.send({'ok':accepted,'running':accepted,'error':'' if accepted else '正在处理其他任务，请稍后再试'},202 if accepted else 409)
             return self.send(studio_api.mutate(db,route,data,method))
         if path.startswith('/api/workbench/'):
             return self.post_workbench(db,path.rsplit('/',1)[-1],data)

@@ -19,6 +19,9 @@ class ReadFailure(Exception):
 
 
 DOUYIN_DOMAINS=('douyin.com','www.douyin.com','creator.douyin.com')
+def is_douyin_host(host):
+    h=(host or '').lower().lstrip('.')
+    return h=='douyin.com' or h.endswith('.douyin.com')
 SEARCH_FEEDS=('/aweme/v1/web/search/item/','/aweme/v1/web/general/search/single/')
 CAPTCHA='#captcha_container, .captcha_verify_container, .vc-captcha-verify'
 BROWSER_APP='Google Chrome for Testing'
@@ -124,7 +127,7 @@ def record_failure(state,code):
     state['code']=code
 
 
-def douyin_cookies(cookies):return [c for c in cookies if isinstance(c,dict) and c.get('domain','').lstrip('.') in DOUYIN_DOMAINS]
+def douyin_cookies(cookies):return [c for c in cookies if isinstance(c,dict) and is_douyin_host(c.get('domain',''))]
 
 
 def save_cookies(cookie_file,cookies):
@@ -269,7 +272,7 @@ def browser_evidence(root,cookie_file,ident):
                 page=context.pages[0] if context.pages else await context.new_page()
                 async def capture(response):
                     parsed=urlsplit(response.url)
-                    if parsed.scheme!='https' or parsed.hostname not in DOUYIN_DOMAINS:return
+                    if parsed.scheme!='https' or not is_douyin_host(parsed.hostname):return
                     is_detail=parsed.path=='/aweme/v1/web/aweme/detail/'
                     is_comment=parsed.path=='/aweme/v1/web/comment/list/'
                     if not (is_detail or is_comment):return
@@ -290,7 +293,7 @@ def browser_evidence(root,cookie_file,ident):
                         if found is None:return
                         state['comments_received']=True
                         for c in found:
-                            if c['id'] not in seen and len(comments)<30:
+                            if c['id'] not in seen and len(comments)<50:
                                 seen.add(c['id']);comments.append(c)
                 def on_response(response):
                     task=asyncio.create_task(capture(response));pending.add(task);task.add_done_callback(pending.discard)
@@ -298,10 +301,14 @@ def browser_evidence(root,cookie_file,ident):
                 await page.goto('https://www.douyin.com/video/'+ident,wait_until='domcontentloaded',timeout=30000)
                 for n in range(12):
                     if state['code']:break
-                    if await page.locator(CAPTCHA).count():record_failure(state,'PLATFORM_BLOCKED');break
+                    if await is_captcha(page):record_failure(state,'PLATFORM_BLOCKED');break
                     await page.wait_for_timeout(1500)
-                    if n in (3,6) and not state['comments_received']:await page.mouse.wheel(0,800)
-                    if rows and state['comments_received']:break
+                    if n in (2,4) and (not state['comments_received'] or len(comments)<20):
+                        try:
+                            await page.evaluate("() => { const el = document.querySelector('[data-e2e=\"comment-list\"]'); if (el) el.scrollTop += 1200; else window.scrollBy(0, 600); }")
+                        except Exception:
+                            pass
+                    if (rows or n>=4) and state['comments_received'] and len(comments)>=20:break
                 if pending:await asyncio.gather(*pending,return_exceptions=True)
                 save_cookies(cookie_file,await context.cookies())
             finally:await context.close()
@@ -324,9 +331,12 @@ def browser_creator(root,cookie_file,url,since_epoch):
 
     def uid_from(value):
         parsed=urlsplit(value)
-        if parsed.hostname not in ('douyin.com','www.douyin.com'):return ''
-        match=re.match(r'^/user/(MS4wLjAB[A-Za-z0-9_-]{5,200})(?:/|$)',parsed.path)
-        return match.group(1) if match else ''
+        host=(parsed.hostname or '').lower()
+        if host not in ('douyin.com','www.douyin.com','m.douyin.com','iesdouyin.com','www.iesdouyin.com'):return ''
+        match=re.match(r'^/(?:share/)?user/(MS4wLjAB[A-Za-z0-9_-]{5,200})(?:/|$)',parsed.path)
+        if match:return match.group(1)
+        sec=(parse_qs(parsed.query).get('sec_uid') or [''])[0]
+        return sec if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',sec) else ''
 
     async def go():
         rows,seen,pending=[],set(),[]
@@ -388,11 +398,19 @@ def browser_creator(root,cookie_file,url,since_epoch):
                 state['uid']=state['uid'] or uid_from(page.url)
                 if not state['uid']:raise ReadFailure('BAD_CREATOR')
                 for body,query,path in pending:consume(body,query,path)
+                pending.clear()
+                cur_host=(urlsplit(page.url).hostname or '').lower()
+                canonical_url='https://www.douyin.com/user/'+state['uid']
+                if cur_host!='www.douyin.com' or ('/user/'+state['uid']) not in page.url:
+                    try:await page.goto(canonical_url,wait_until='domcontentloaded',timeout=45000)
+                    except Exception:
+                        if not (state['received'] or uid_from(page.url)):raise
+                for body,query,path in pending:consume(body,query,path)
                 for step in range(16):
                     await page.wait_for_timeout(1800)
                     if await is_captcha(page):record_failure(state,'PLATFORM_BLOCKED');break
                     if state['code'] or state['complete']:break
-                    if state['received'] and step<10:await page.mouse.wheel(0,1600)
+                    if step<10 and (state['received'] or step in (1,3,5,7)):await page.mouse.wheel(0,1600)
                 if not state['received'] and not state['code']:state['code']='TIMEOUT'
                 save_cookies(cookie_file,await context.cookies())
             finally:
@@ -499,7 +517,7 @@ def run(action,query,limit,root,days):
         rows,comments,state=browser_evidence(root,cookie_file,query)
         items=[v for r in rows if (v:=public_item(r))][:1]
         if state['code'] in ('PLATFORM_BLOCKED','NEED_LOGIN','RATE_LIMITED'):raise ReadFailure(state['code'])
-        if not items:raise ReadFailure('NO_PUBLIC_DATA')
+        if not items and not comments:raise ReadFailure('NO_PUBLIC_DATA')
         return {'ok':True,'items':items,'comments':comments,
                 'comments_received':state['comments_received']}
     if action=='detail':

@@ -732,6 +732,13 @@ def topic_document(value):
     doc = {key:text(value.get(key,''),key,width,key=='title') for key,width in TOPIC_FIELDS.items()}
     for key in ('outline','materials'):
         doc[key] = strings(value.get(key,[]),key,20,1000)
+    raw_vp = value.get('viral_prob')
+    if type(raw_vp) is int and 1 <= raw_vp <= 100:
+        doc['viral_prob'] = raw_vp
+    if value.get('viral_formula'):
+        doc['viral_formula'] = text(value.get('viral_formula', ''), 'viral_formula', 300)
+    if 'note' in value:
+        doc['note'] = text(value.get('note', ''), 'note', 500)
     return doc
 
 

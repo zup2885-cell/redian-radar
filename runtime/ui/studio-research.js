@@ -13,8 +13,8 @@
     window.App.openModal(`
       <h2>添加对标抖音博主</h2>
       <form id="addAccForm" class="form">
-        <label class="stack">抖音主页链接 *
-          <input class="inp" name="url" required placeholder="https://www.douyin.com/user/MS4wLjABAAAA...">
+        <label class="stack">抖音主页或作品链接 *
+          <input class="inp" name="url" required placeholder="支持主页链接、v.douyin.com 短链/口令，或该博主的任意视频链接">
         </label>
         <div class="form-grid">
           <label class="stack">博主名称（可先填昵称）<input class="inp" name="name" placeholder="例如：小鱼聊AI"></label>
@@ -61,7 +61,8 @@
         await window.App.loadAll(true);
         await window.App.loadResearch(true);
         await window.App.renderCurrentRoute();
-        window.App.toast('已添加对标博主');
+        window.App.toast(created?.auto_syncing ? '已添加博主，正在后台同步作品…' : '已添加对标博主');
+        if (created?.auto_syncing) window.App.pollGrab('同步新添加的对标博主');
       } catch (err) {
         window.App.toast(err.message, 'err');
       }
@@ -612,7 +613,9 @@
       .join('');
 
     let bodyHtml = '<div class="card"><div class="muted">正在计算对标分析与跨号洞察…</div></div>';
-    if (rs) {
+    if (sub === 'bench') {
+      bodyHtml = '<div id="rsBenchHost" class="rs-bench-host"></div>';
+    } else if (rs) {
       if (sub === 'compare') bodyHtml = renderCompare(rs);
       else if (sub === 'report') bodyHtml = renderReport(rs);
       else bodyHtml = renderSummary(rs);
@@ -635,6 +638,9 @@
       </div>
     `;
 
+    if (sub === 'bench' && window.SurveyModule) {
+      window.SurveyModule.renderBench(host.querySelector('#rsBenchHost'));
+    }
     bindEvents(host, rs);
   }
 

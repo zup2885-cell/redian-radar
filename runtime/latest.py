@@ -4,7 +4,7 @@ import json
 import math
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import radar
 import workbench
@@ -108,11 +108,32 @@ def reset_content(db,backup_path):
     init_schema(db)
 
 
+def _creator_uid(url):
+    parsed=urlsplit(str(url or '').strip())
+    match=re.match(r'^/(?:share/)?user/([^/?#]+)',parsed.path)
+    if match:return match.group(1)
+    sec=(parse_qs(parsed.query).get('sec_uid') or [''])[0]
+    if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',sec):return sec
+    if (parsed.hostname or '').lower()=='v.douyin.com':return ''
+    tail=str(url or '').rstrip('/').rsplit('/',1)[-1]
+    return tail if tail and (tail.startswith('MS4wLjAB') or 'douyin.com' not in str(url or '')) else ''
+
+
 def accept_many(db,creator_id,items,source='Qovia 最新作品列表',checked_at=None,profile=None):
     """Save a creator's continuous video history without deleting previous works."""
     creator=db.execute('select * from monitored_creators where id=?',(creator_id,)).fetchone()
     if not creator:raise ValueError('找不到这个博主。')
-    uid=creator['url'].rsplit('/',1)[-1]
+    uid=_creator_uid(creator['url'])
+    if not uid:
+        found={str(x.get('author_sec_uid') or '').strip() for x in (items or []) if isinstance(x,dict) and x.get('author_sec_uid')}
+        valid={u for u in found if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',u)}
+        if len(valid)==1:
+            uid=next(iter(valid))
+            canonical='https://www.douyin.com/user/'+uid
+            dup=db.execute('select id from monitored_creators where profile_id=? and url=? and id!=?',(creator['profile_id'],canonical,creator_id)).fetchone()
+            if not dup:
+                db.execute('update monitored_creators set url=? where id=?',(canonical,creator_id))
+    if not uid:raise ValueError('视频作者与博主不匹配。')
     now=time.time() if checked_at is None else checked_at
     by_id={}
     for item in items or []:
@@ -169,7 +190,9 @@ def accept_many(db,creator_id,items,source='Qovia 最新作品列表',checked_at
 def accept(db,creator_id,item,source='Qovia 最新作品列表',checked_at=None):
     creator=db.execute('select * from monitored_creators where id=?',(creator_id,)).fetchone()
     if not creator:raise ValueError('找不到这个博主。')
-    uid=creator['url'].rsplit('/',1)[-1]
+    uid=_creator_uid(creator['url'])
+    if not uid and isinstance(item,dict) and re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',str(item.get('author_sec_uid') or '')):
+        uid=item['author_sec_uid']
     if item.get('author_sec_uid')!=uid:raise ValueError('视频作者与博主不匹配。')
     vid=str(item.get('aweme_id') or '');epoch=parse_epoch(item.get('published_epoch'))
     if not re.fullmatch(r'\d{15,20}',vid) or epoch is None or not 0<epoch<=time.time()+300:
@@ -203,7 +226,8 @@ def fetch_creator(db,creator_id,requester=None,token=None):
     import qovia
     row=db.execute('select * from monitored_creators where id=?',(creator_id,)).fetchone()
     if not row:raise ValueError('找不到这个博主。')
-    uid=row['url'].rsplit('/',1)[-1]
+    uid=_creator_uid(row['url'])
+    if not uid:raise ValueError('请先刷新一次这位博主，以解析完整抖音主页地址。')
     call=requester or qovia.request
     doc=call('douyin/creator_videos',{'user_id':uid,'sort':'latest','cursor':0},qovia.key('douyin') if token is None else token)
     if not isinstance(doc,dict) or not isinstance(doc.get('items'),list):raise ValueError('作品列表返回格式不正确。')
@@ -235,17 +259,17 @@ def record_failure(db,creator_id,message):
     db.execute('''update latest_creator_slots set failures=failures+1,error=?,next_attempt=? where creator_id=?''',
                (message,now+3600,creator_id));db.commit()
     row=db.execute('select failures from latest_creator_slots where creator_id=?',(creator_id,)).fetchone()
-    if row and row[0]==3:radar.notify('爆款雷达：博主最新视频已连续 3 次读取失败，请打开设置检查。')
+    if row and row[0]==3:radar.notify('热点雷达：博主最新视频已连续 3 次读取失败，请打开设置检查。')
 
 
-def refresh_creator(db,creator_id):
+def refresh_creator(db,creator_id,manual=False):
     import qovia,monitor
     row=db.execute('select * from monitored_creators where id=?',(creator_id,)).fetchone()
     if not row:raise ValueError('找不到这个博主。')
     try:
-        if qovia.status()['douyin']:
+        if qovia.status()['douyin'] and _creator_uid(row['url']):
             fetch_creator(db,creator_id);return '已按发布时间更新博主作品记录。'
-        result=monitor.scan_creator(db,creator_id,row['profile_id'])
+        result=monitor.scan_creator(db,creator_id,row['profile_id'],manual=manual)
         current=db.execute('select last_error from monitored_creators where id=?',(creator_id,)).fetchone()
         if current and current['last_error']:raise ValueError(current['last_error'])
         return result

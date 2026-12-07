@@ -10,7 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import urllib.request
 import uuid
 
@@ -18,6 +18,7 @@ import radar
 import workbench
 
 DAY=24*60*60
+FAKE_IP_NET=ipaddress.ip_network('198.18.0.0/15')
 ERRORS={
     'NEED_LOGIN':'需要登录抖音，请打开采集与设置完成登录。',
     'PLATFORM_BLOCKED':'抖音要求本人验证，已暂停本次检查。',
@@ -75,12 +76,126 @@ def normalize_creator_url(value):
     except ValueError:raise ValueError('博主链接格式不正确。') from None
     if parsed.username or parsed.password or port is not None:
         raise ValueError('博主链接格式不正确。')
-    if parsed.hostname in ('douyin.com','www.douyin.com'):
-        match=re.fullmatch(r'/user/(MS4wLjAB[A-Za-z0-9_-]{5,200})/?',parsed.path)
+    host=(parsed.hostname or '').lower()
+    if host in ('douyin.com','www.douyin.com','m.douyin.com','iesdouyin.com','www.iesdouyin.com'):
+        match=re.fullmatch(r'/(?:share/)?user/(MS4wLjAB[A-Za-z0-9_-]{5,200})/?',parsed.path)
         if match:return 'https://www.douyin.com/user/'+match.group(1)
-    if parsed.hostname=='v.douyin.com' and re.fullmatch(r'/[A-Za-z0-9_-]{3,100}/?',parsed.path):
+        sec=(parse_qs(parsed.query).get('sec_uid') or [''])[0]
+        if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',sec):
+            return 'https://www.douyin.com/user/'+sec
+    if host=='v.douyin.com' and re.fullmatch(r'/[A-Za-z0-9_-]{3,100}/?',parsed.path):
         return 'https://v.douyin.com/'+parsed.path.strip('/')+'/'
     raise ValueError('请使用抖音博主主页链接或分享短链接。')
+
+
+def _safe_host_allowed(host):
+    host=(host or '').lower().rstrip('.')
+    return host in ('douyin.com','iesdouyin.com') or host.endswith('.douyin.com') or host.endswith('.iesdouyin.com')
+
+
+def _validate_douyin_url(url):
+    parsed=urlsplit(url)
+    if parsed.scheme not in ('http','https') or parsed.username or parsed.password:
+        raise ValueError('非法重定向地址')
+    if parsed.port not in (None,80,443):
+        raise ValueError('非法重定向端口')
+    host=(parsed.hostname or '').lower()
+    if not _safe_host_allowed(host):
+        raise ValueError('非抖音域名')
+    try:
+        infos=socket.getaddrinfo(host,None)
+        for info in infos:
+            ip=ipaddress.ip_address(info[4][0].split('%')[0])
+            if not (ip.is_global or (ip.version==4 and ip in FAKE_IP_NET)):
+                raise ValueError('禁止访问非公网地址')
+    except OSError as exc:
+        raise ValueError('域名解析失败') from exc
+
+
+class _SafeDouyinRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        target=urllib.request.urljoin(req.full_url,newurl)
+        _validate_douyin_url(target)
+        return super().redirect_request(req,fp,code,msg,headers,target)
+
+
+def _resolve_short_url(short_url):
+    _validate_douyin_url(short_url)
+    opener=urllib.request.build_opener(_SafeDouyinRedirect())
+    req=urllib.request.Request(short_url,headers={'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'})
+    with opener.open(req,timeout=8) as resp:
+        final_url=resp.geturl()
+        _validate_douyin_url(final_url)
+        return final_url
+
+
+def _extract_url_candidate(value):
+    if not isinstance(value,str) or len(value)>4000:
+        raise ValueError('请粘贴抖音博主主页链接、分享口令或任意作品链接。')
+    raw=value.strip()
+    if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',raw):
+        return 'https://www.douyin.com/user/'+raw
+    match=re.search(r'https?://[^\s<>"\']+',raw)
+    if match:
+        url=match.group(0).rstrip('.,，。;；!！?？)]）')
+        if url.startswith('http://'):url='https://'+url[7:]
+        return url
+    bare=re.search(r'(?:www\.|m\.|v\.)?(?:douyin|iesdouyin)\.com/[^\s<>"\']+',raw)
+    if bare:
+        return 'https://'+bare.group(0).rstrip('.,，。;；!！?？)]）')
+    return ''
+
+
+def _extract_video_id(url):
+    parsed=urlsplit(url)
+    host=(parsed.hostname or '').lower()
+    if not _safe_host_allowed(host):return ''
+    match=re.match(r'^/(?:share/)?(?:video|note)/(\d{8,30})(?:/|$)',parsed.path)
+    if match:return match.group(1)
+    mid=(parse_qs(parsed.query).get('modal_id') or [''])[0]
+    if re.fullmatch(r'\d{8,30}',mid):return mid
+    return ''
+
+
+def resolve_creator_input(db,pid,value,redirect_resolver=None,video_reader=None):
+    """Resolve homepage URLs, short links, sec_uids, or video links into a canonical creator entry."""
+    workbench.profile(db,pid)
+    candidate=_extract_url_candidate(value)
+    if not candidate:
+        raise ValueError('请粘贴抖音博主主页链接、分享口令或该博主的一条视频链接。')
+    short_url=''
+    try:
+        canonical=normalize_creator_url(candidate)
+        if not canonical.startswith('https://v.douyin.com/'):
+            return dict(url=canonical,name='')
+        short_url=canonical
+    except ValueError:
+        short_url=''
+    target_url=short_url or candidate
+    if short_url:
+        try:
+            resolved=(redirect_resolver or _resolve_short_url)(short_url)
+            try:
+                return dict(url=normalize_creator_url(resolved),name='')
+            except ValueError:
+                target_url=resolved
+        except Exception:
+            return dict(url=short_url,name='')
+    vid=_extract_video_id(target_url)
+    if not vid:
+        raise ValueError('请使用抖音博主主页链接、分享短链接，或该博主的单个视频链接。')
+    resp=(video_reader or (lambda x:radar.dy('detail',x,1,7)))(vid)
+    if not isinstance(resp,dict) or not resp.get('ok'):
+        code=((resp or {}).get('error') or {}).get('code','UPSTREAM_BROKEN') if isinstance(resp,dict) else 'UPSTREAM_BROKEN'
+        err=ERRORS.get(code,'暂未能读取该视频信息')
+        raise ValueError(f'检测到视频链接，但自动识别作者失败（{err}）。请点进博主主页后复制「主页分享链接」添加。')
+    for item in (resp.get('items') or []):
+        if not isinstance(item,dict):continue
+        sec=str(item.get('author_sec_uid') or '').strip()
+        if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',sec):
+            name=str(item.get('author') or '').strip()[:60]
+            return dict(url='https://www.douyin.com/user/'+sec,name=name)
+    raise ValueError('检测到视频链接，但未拿到博主主页 ID；请在抖音点进该博主主页后复制「主页分享链接」添加。')
 
 
 def add_creator(db,request):
@@ -142,7 +257,7 @@ def creators(db,pid):
                  benchmark=focus.creator_baseline(db,pid,r['id']),top_video=focus.creator_top(db,pid,r['id'])) for r in rows]
 
 
-AVATAR_HOSTS=('douyinpic.com','byteimg.com','pstatp.com','snssdk.com')
+AVATAR_HOSTS=('douyinpic.com','byteimg.com','pstatp.com','snssdk.com','toutiaoimg.com','ibytedtos.com')
 
 
 def avatar_url_allowed(value):
@@ -152,7 +267,12 @@ def avatar_url_allowed(value):
         if len(value)>4096 or parsed.scheme!='https' or parsed.username or parsed.password or parsed.port not in (None,443):return False
         if not any(host==suffix or host.endswith('.'+suffix) for suffix in AVATAR_HOSTS):return False
         addresses=socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)
-        return bool(addresses) and all(ipaddress.ip_address(a[4][0]).is_global for a in addresses)
+        if not addresses:return False
+        for a in addresses:
+            ip=ipaddress.ip_address(a[4][0].split('%')[0])
+            if not (ip.is_global or (ip.version==4 and ip in FAKE_IP_NET)):
+                return False
+        return True
     except (OSError,ValueError,TypeError):return False
 
 
@@ -168,12 +288,17 @@ def save_avatar(db,ident,url):
     try:
         request=urllib.request.Request(url,headers={'User-Agent':radar.UA,'Referer':'https://www.douyin.com/'})
         with urllib.request.build_opener(AvatarRedirect()).open(request,timeout=15) as response:
-            data=response.read(1024*1024+1)
-        if not data or len(data)>1024*1024:return False
+            data=response.read(2*1024*1024+1)
+        if not data or len(data)>2*1024*1024:return False
         if data.startswith(b'\xff\xd8\xff'):mime='image/jpeg'
         elif data.startswith(b'\x89PNG\r\n\x1a\n'):mime='image/png'
         elif data.startswith((b'GIF87a',b'GIF89a')):mime='image/gif'
-        elif data.startswith(b'RIFF') and data[8:12]==b'WEBP':mime='image/webp'
+        elif data.startswith(b'RIFF') and len(data)>=12 and data[8:12]==b'WEBP':mime='image/webp'
+        elif len(data)>=12 and data[4:8]==b'ftyp' and data[8:12] in (b'heic',b'heix',b'hevc',b'hevx',b'mif1',b'msf1'):
+            import creator_feed
+            converted=creator_feed.convert_heic_to_jpeg(data)
+            if not converted:return False
+            data,mime=converted,'image/jpeg'
         else:return False
         db.execute('''insert into monitored_portraits values(?,?,?,?) on conflict(creator_id)
                    do update set mime=excluded.mime,image=excluded.image,observed_at=excluded.observed_at''',
@@ -200,7 +325,7 @@ def _read_creator(url,since):
     return radar.dy('creator',url,1,int(since),timeout=150)
 
 
-def scan_creator(db,ident,pid,reader=None,at=None):
+def scan_creator(db,ident,pid,reader=None,at=None,manual=False):
     row=creator(db,ident,pid)
     if not row['enabled']:return '该博主已暂停跟踪。'
     started=at if at is not None else time.time()
@@ -214,7 +339,7 @@ def scan_creator(db,ident,pid,reader=None,at=None):
         return message
     last=account.get('last_search_at') or 0
     gap=max(20,radar.setting(db,'search_gap_minutes'))*60
-    if last and started-last<gap:
+    if not manual and last and started-last<gap:
         minutes=max(1,int((gap-(started-last))/60)+1)
         message=f'距离上次抖音读取太近，约 {minutes} 分钟后可继续。'
         db.execute('update monitored_creators set last_error=? where id=?',(message,ident));db.commit()
@@ -232,18 +357,38 @@ def scan_creator(db,ident,pid,reader=None,at=None):
     raw=response.get('items')
     if not isinstance(raw,list):raise ValueError('博主作品返回格式不正确。')
     profile=response.get('profile') if isinstance(response.get('profile'),dict) else {}
+    canonical=normalize_creator_url(response.get('resolved_url') or row['url'])
+    if canonical.startswith('https://v.douyin.com/'):
+        sec_uids={str(x.get('author_sec_uid') or '').strip() for x in raw if isinstance(x,dict) and x.get('author_sec_uid')}
+        valid_secs=[s for s in sec_uids if re.fullmatch(r'MS4wLjAB[A-Za-z0-9_-]{5,200}',s)]
+        if len(valid_secs)==1:
+            canonical='https://www.douyin.com/user/'+valid_secs[0]
+    duplicate=db.execute('select id from monitored_creators where profile_id=? and url=? and id!=?',(pid,canonical,ident)).fetchone()
+    if duplicate:
+        message='这个账号已经在跟踪列表中，请使用已有的博主记录。'
+        db.execute('update monitored_creators set last_error=? where id=?',(message,ident));db.commit()
+        return message
+    profile_name=profile.get('name') if isinstance(profile.get('name'),str) else ''
+    name=profile_name.strip()[:150] or next((str(x.get('author') or '').strip()[:150] for x in raw if isinstance(x,dict) and x.get('author')),row['display_name'])
+    db.execute('update monitored_creators set url=?,display_name=? where id=?',(canonical,name or row['display_name'],ident))
+    db.commit()
     import latest
     if latest.enabled(db):
-        canonical=normalize_creator_url(response.get('resolved_url') or row['url'])
-        uid=canonical.rsplit('/',1)[-1]
+        uid=latest._creator_uid(canonical) or canonical.rsplit('/',1)[-1]
         items=latest.select_videos(raw,uid,started)
         if not items:
             update_public_profile(db, ident, profile)
+            if isinstance(profile,dict) and profile.get('avatar_url'):save_avatar(db,ident,profile['avatar_url'])
             message='没有读到可核对发布时间的视频；图文和生活照不会导入。'
             db.execute('update monitored_creators set last_error=? where id=?',(message,ident));db.commit()
             return message
         saved=latest.accept_many(db,ident,items,'抖音博主主页',started,profile=profile)
         if isinstance(profile,dict) and profile.get('avatar_url'):save_avatar(db,ident,profile['avatar_url'])
+        if reader is None and os.environ.get('BAOKUAN_DISABLE_COVER_FETCH')!='1':
+            import creator_feed
+            for it in items[:6]:
+                try:creator_feed.get_cover(db,pid,it['aweme_id'],fetch=True)
+                except Exception:pass
         radar.account_ready(db,'已检查对标博主更新。')
         return f"已检查这位博主，本次读到 {saved['total']} 条作品，新增 {saved['added']} 条，连续记录已保留。"
     canonical=normalize_creator_url(response.get('resolved_url') or row['url'])

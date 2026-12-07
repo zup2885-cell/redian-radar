@@ -3,19 +3,19 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>爆款雷达</string>
+	<string>热点雷达</string>
 	<key>CFBundleExecutable</key>
 	<string>baokuan-radar</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.azu.baokuan-radar</string>
 	<key>CFBundleName</key>
-	<string>爆款雷达</string>
+	<string>热点雷达</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.11.0</string>
+	<string>2.14.0</string>
 	<key>CFBundleVersion</key>
-	<string>61</string>
+	<string>68</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSAppTransportSecurity</key>

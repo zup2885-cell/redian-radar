@@ -41,11 +41,19 @@
     accountSnapshots: null,
     videoTools: null,
     research: null,
+    survey: null,
+    lowfan: null,
+    comments: null,
     researchRange: 0,
     grab: { running: false },
-    route: 'eagle',
-    sub: 'rec',
+    route: 'hot',
+    sub: '',
     detailId: '',
+    henVid: '',
+    inspireMode: 'single',
+    lowfanPrefillQ: '',
+    commentPrefillVid: '',
+    peersSort: 'latest',
     selectedDay: '',
     feedTab: 'creator',
     selectedCreatorId: '',
@@ -159,14 +167,23 @@
 
   function toast(msg, kind = '') {
     const el = document.getElementById('toast');
-    if (!el) return;
-    el.textContent = String(msg || '');
-    el.dataset.kind = kind || '';
-    el.hidden = false;
+    if (el) {
+      el.textContent = String(msg || '');
+      el.dataset.kind = kind || '';
+      el.hidden = false;
+    }
+    const dlg = document.getElementById('dialog');
+    const dt = document.getElementById('dialogToast');
+    if (dt && dlg?.open) {
+      dt.textContent = String(msg || '');
+      dt.className = 'dialog-toast' + (kind === 'err' ? ' err' : ' ok');
+      dt.hidden = false;
+    }
     clearTimeout(S.toastTimer);
     S.toastTimer = setTimeout(() => {
-      el.hidden = true;
-    }, 3400);
+      if (el) el.hidden = true;
+      if (dt) dt.hidden = true;
+    }, 3800);
   }
 
   function openModal(html, wide = false) {
@@ -174,6 +191,8 @@
     const content = document.getElementById('dialogContent');
     if (!dlg || !content) return;
     content.innerHTML = html;
+    const dt = document.getElementById('dialogToast');
+    if (dt) dt.hidden = true;
     dlg.classList.toggle('wide', Boolean(wide));
     if (typeof dlg.showModal === 'function') {
       if (!dlg.open) dlg.showModal();
@@ -185,6 +204,8 @@
   function closeModal() {
     const dlg = document.getElementById('dialog');
     if (!dlg) return;
+    const dt = document.getElementById('dialogToast');
+    if (dt) dt.hidden = true;
     if (typeof dlg.close === 'function' && dlg.open) {
       dlg.close();
     } else {
@@ -218,26 +239,22 @@
     return `<div class="intent-bar">${barHtml}</div><div class="intent-legend">${legendHtml}</div>`;
   }
 
+  function renderProbBadge(prob, formula = '', prefix = '爆款概率') {
+    if (prob === null || prob === undefined || Number.isNaN(Number(prob))) return '';
+    const p = Math.max(1, Math.min(99, Math.round(Number(prob))));
+    const cls = p >= 75 ? 'high' : (p >= 55 ? 'mid' : 'low');
+    return `<span class="prob-badge ${cls}" title="${esc(formula || `${prefix} ${p}%`)}">${esc(prefix)} <b class="num">${p}%</b></span>`;
+  }
+
   function renderEagleTabs(active) {
-    const all = S.all || {};
-    const home = S.home || {};
-    const libCount = Array.isArray(all.pool) ? all.pool.length : 0;
-    const pendingNotes = Array.isArray(home.notes) ? home.notes.filter((n) => !n.done).length : 0;
-    const accountCount = Array.isArray(all.accounts) ? all.accounts.length : (S.monitor?.creator_count || 0);
     const tabs = [
-      { id: 'rec', hash: '#eagle/rec', label: '对标动态' },
-      { id: 'lib', hash: '#eagle/lib', label: '选题库', badge: libCount },
-      { id: 'remind', hash: '#eagle/remind', label: '今日提醒', badge: pendingNotes },
-      { id: 'compare', hash: '#eagle/compare', label: '对标账号', badge: accountCount },
-      { id: 'report', hash: '#eagle/report', label: '单号深度报告' },
-      { id: 'summary', hash: '#eagle/summary', label: '跨号规律看板' },
+      { id: 'compare', hash: '#eagle/compare', label: '对标账号管理总表' },
+      { id: 'report', hash: '#eagle/report', label: '单号深度报告归档' },
+      { id: 'summary', hash: '#eagle/summary', label: '跨号规律看板归档' },
+      { id: 'back', hash: '#peers', label: '← 返回对标更新' },
     ];
-    return `<nav class="tabs" aria-label="对标分析子导航">${tabs
-      .map(
-        (t) => `<a href="${t.hash}" class="tab ${active === t.id ? 'on' : ''}">${esc(t.label)}${
-          t.badge !== undefined ? `<b class="num">${t.badge}</b>` : ''
-        }</a>`
-      )
+    return `<nav class="tabs" aria-label="历史归档视图">${tabs
+      .map((t) => `<a href="${t.hash}" class="tab ${active === t.id ? 'on' : ''}">${esc(t.label)}</a>`)
       .join('')}</nav>`;
   }
 
@@ -284,39 +301,85 @@
   }
 
   function parseRoute() {
-    const raw = (location.hash || '#eagle/rec').replace(/^#/, '');
+    const raw = (location.hash || '#hot').replace(/^#/, '');
     const [head, qs] = raw.split('?');
     const parts = head.split('/').filter(Boolean);
-    const root = parts[0] || 'eagle';
-    if (root === 'dog') {
-      S.route = 'dog';
+    const root = parts[0] || 'hot';
+    const sp = qs ? new URLSearchParams(qs) : null;
+
+    if (root === 'hot' || root === 'dog') {
+      S.route = 'hot';
       S.sub = '';
       S.detailId = '';
       return;
     }
-    if (root === 'hen') {
-      S.route = 'hen';
+    if (root === 'peers') {
+      S.route = 'peers';
       S.sub = '';
+      S.detailId = '';
+      return;
+    }
+    if (root === 'lowfan') {
+      S.route = 'lowfan';
+      S.sub = '';
+      if (sp && sp.get('q')) S.lowfanPrefillQ = sp.get('q');
+      return;
+    }
+    if (root === 'comments') {
+      if (!S.route || S.route === 'comments') S.route = 'peers';
       if (parts[1] && parts[1].startsWith('vid=')) {
-        S.henVid = decodeURIComponent(parts[1].slice(4));
-      } else if (qs) {
-        const sp = new URLSearchParams(qs);
-        if (sp.get('vid')) S.henVid = sp.get('vid');
+        S.commentPrefillVid = decodeURIComponent(parts[1].slice(4));
+      } else if (sp && sp.get('vid')) {
+        S.commentPrefillVid = sp.get('vid');
       }
       return;
     }
-    S.route = 'eagle';
+    if (root === 'inspire' || root === 'hen') {
+      S.route = 'inspire';
+      S.sub = '';
+      if (parts[1] === 'bench') S.inspireMode = 'bench';
+      else if (parts[1] && parts[1].startsWith('vid=')) {
+        S.inspireMode = 'single';
+        S.henVid = decodeURIComponent(parts[1].slice(4));
+      } else if (sp && sp.get('vid')) {
+        S.inspireMode = 'single';
+        S.henVid = sp.get('vid');
+      }
+      return;
+    }
+    if (root === 'topics') {
+      S.route = 'topics';
+      S.sub = parts[1] || 'lib';
+      if (S.sub === 'detail' && sp) S.detailId = sp.get('id') || '';
+      return;
+    }
+
+    // Legacy #eagle/* compatibility mapping
     const sub = parts[1] || 'rec';
-    S.sub = ['rec', 'lib', 'remind', 'compare', 'report', 'summary', 'detail'].includes(sub) ? sub : 'rec';
-    if (S.sub === 'detail' && qs) {
-      const sp = new URLSearchParams(qs);
-      S.detailId = sp.get('id') || '';
+    if (sub === 'rec') {
+      S.route = 'peers';
+      S.sub = '';
+    } else if (sub === 'bench') {
+      S.route = 'inspire';
+      S.inspireMode = 'bench';
+      S.sub = '';
+    } else if (['lib', 'remind', 'detail'].includes(sub)) {
+      S.route = 'topics';
+      S.sub = sub;
+      if (sub === 'detail' && sp) S.detailId = sp.get('id') || '';
+    } else if (['compare', 'report', 'summary'].includes(sub)) {
+      S.route = 'eagle';
+      S.sub = sub;
+    } else {
+      S.route = 'hot';
+      S.sub = '';
     }
   }
 
   function setActiveRail() {
+    const activeNav = S.route === 'eagle' ? 'topics' : S.route;
     document.querySelectorAll('.rail-slot[data-nav]').forEach((btn) => {
-      btn.classList.toggle('on', btn.dataset.nav === S.route);
+      btn.classList.toggle('on', btn.dataset.nav === activeNav);
     });
   }
 
@@ -366,22 +429,29 @@
   async function renderCurrentRoute() {
     parseRoute();
     setActiveRail();
-    const isWide = S.route === 'dog' || S.route === 'hen' || ['compare', 'report', 'summary'].includes(S.sub);
+    const isWide = S.route !== 'topics';
     setLayoutMode(isWide);
 
     const ws = document.getElementById('workspaceHost');
     const main = document.getElementById('main');
     const aside = document.getElementById('aside');
 
-    if (S.route === 'dog') {
+    if (S.route === 'hot') {
       if (window.HotModule) window.HotModule.render(ws);
       return;
     }
-    if (S.route === 'hen') {
-      if (window.BreakdownModule) window.BreakdownModule.render(ws, S.henVid || '');
+    if (S.route === 'peers') {
+      if (window.HomeModule && window.HomeModule.renderPeers) {
+        window.HomeModule.renderPeers(ws);
+      }
       return;
     }
-    if (['compare', 'report', 'summary'].includes(S.sub)) {
+    if (S.route === 'lowfan') {
+      if (window.LowFanModule) window.LowFanModule.render(ws, S.lowfanPrefillQ || '');
+      S.lowfanPrefillQ = '';
+    } else if (S.route === 'inspire') {
+      if (window.BreakdownModule) window.BreakdownModule.render(ws, S.henVid || '', S.inspireMode || 'single');
+    } else if (S.route === 'eagle' && ['compare', 'report', 'summary'].includes(S.sub)) {
       if (window.ResearchModule) {
         window.ResearchModule.render(ws, S.sub);
         loadResearch().then(() => {
@@ -390,10 +460,13 @@
           }
         }).catch((err) => toast(err.message, 'err'));
       }
-      return;
+    } else if (window.HomeModule) {
+      window.HomeModule.render(main, aside, S.sub || 'lib');
     }
-    if (window.HomeModule) {
-      window.HomeModule.render(main, aside, S.sub);
+    if (S.commentPrefillVid && window.CommentsDrawer) {
+      const targetVid = S.commentPrefillVid;
+      S.commentPrefillVid = '';
+      window.CommentsDrawer.open({ videoId: targetVid });
     }
   }
 
@@ -414,7 +487,16 @@
             toast(g.result || `${label}完成`, 'ok');
           }
           await loadAll(true);
-          if (['compare', 'report', 'summary'].includes(S.sub)) {
+          if (window.SurveyModule) {
+            window.SurveyModule.invalidate();
+            if (S.route === 'hot' || S.route === 'inspire') {
+              await window.SurveyModule.ensureSurveyState(true);
+            }
+          }
+          if (window.LowFanModule && S.route === 'lowfan') {
+            await window.LowFanModule.refresh(true);
+          }
+          if (S.route === 'eagle' && ['compare', 'report', 'summary'].includes(S.sub)) {
             S.research = null;
             await loadResearch(true);
           }
@@ -476,6 +558,7 @@
           await api('/api/studio/ips/current', 'POST', { id: picked });
           closeModal();
           S.research = null;
+          S.survey = null;
           S.ownAccount = null;
           S.accountSnapshots = null;
           S.selectedFeedKey = '';
@@ -1035,10 +1118,20 @@
 
   function openCreateTopicModal(prefill = {}) {
     openModal(`
-      <h2>加入选题库</h2>
+      <h2>加入我的选题库</h2>
       <form id="createTopicForm" class="form">
         <label class="stack">选题标题 *
           <input class="inp" name="name" value="${esc(prefill.name || '')}" required placeholder="输入你的选题标题">
+        </label>
+        ${prefill.viral_prob ? `<div class="formula-box"><div>${renderProbBadge(prefill.viral_prob, prefill.viral_formula || '')}</div><div class="muted">${esc(prefill.viral_formula || '')}</div></div>` : ''}
+        <label class="stack">建议开场口播（可选）
+          <textarea class="inp" name="opening" rows="2" placeholder="前 3 秒钩子话术…">${esc(prefill.opening || '')}</textarea>
+        </label>
+        <label class="stack">切入角度说明（可选）
+          <textarea class="inp" name="angle" rows="2" placeholder="切入方向与差异化要点…">${esc(prefill.angle || '')}</textarea>
+        </label>
+        <label class="stack">随手备注（为什么想拍 / 注意点）
+          <input class="inp" name="note" value="${esc(prefill.note || '')}" placeholder="例如：适合周末实拍、先对比两款…">
         </label>
         <div class="actions">
           <button type="button" class="btn secondary" id="cancelCreateTopicBtn">取消</button>
@@ -1049,17 +1142,24 @@
     document.getElementById('cancelCreateTopicBtn')?.addEventListener('click', closeModal);
     document.getElementById('createTopicForm')?.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const name = String(new FormData(ev.currentTarget).get('name') || '').trim();
+      const fd = new FormData(ev.currentTarget);
+      const name = String(fd.get('name') || '').trim();
       if (!name) return;
       try {
         await api('/api/studio/projects', 'POST', {
           name,
+          opening: String(fd.get('opening') || '').trim(),
+          angle: String(fd.get('angle') || '').trim(),
+          note: String(fd.get('note') || '').trim(),
+          viral_prob: typeof prefill.viral_prob === 'number' ? prefill.viral_prob : undefined,
+          viral_formula: prefill.viral_formula || '',
+          outline: Array.isArray(prefill.outline) ? prefill.outline : undefined,
           ref_id: prefill.ref_id || '',
           ref_video_id: prefill.ref_video_id || '',
         });
         closeModal();
         await loadAll();
-        toast('已加入选题库（准备拍）');
+        toast('已加入我的选题（准备拍）');
       } catch (err) {
         toast(err.message, 'err');
       }
@@ -1137,11 +1237,21 @@
     document.querySelectorAll('.rail-slot[data-nav]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nav = btn.dataset.nav;
-        location.hash = nav === 'eagle' ? '#eagle/rec' : `#${nav}`;
+        location.hash = `#${nav}`;
       });
     });
     document.getElementById('ipBtn')?.addEventListener('click', () => openIpModal('list'));
     window.addEventListener('hashchange', () => renderCurrentRoute());
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        const dlg = document.getElementById('dialog');
+        if (dlg && dlg.open) return;
+        const drw = document.getElementById('commentDrawer');
+        if (drw && !drw.hidden && window.CommentsDrawer) {
+          window.CommentsDrawer.close();
+        }
+      }
+    });
   }
 
   window.App = {
@@ -1157,6 +1267,7 @@
     shortText,
     shortDate,
     makeInitialAvatar,
+    renderProbBadge,
     api,
     toast,
     openModal,

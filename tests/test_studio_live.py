@@ -17,7 +17,9 @@ class LiveStudio(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root=Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        source=sqlite3.connect('file:/Users/m3air/Library/Application Support/BaokuanRadar/radar.sqlite3?mode=ro',uri=True)
+        prod_db=Path.home()/'Library/Application Support/BaokuanRadar/radar.sqlite3'
+        if not prod_db.is_file():raise unittest.SkipTest('未找到本机快照库')
+        source=sqlite3.connect(prod_db.as_uri()+'?mode=ro',uri=True)
         target=sqlite3.connect(root/'radar.sqlite3');source.backup(target);target.close();source.close()
         cls.radar=importlib.import_module('radar');cls.api=importlib.import_module('studio_api')
         cls.enterClassContext(patch.object(cls.radar,'DATA',root))

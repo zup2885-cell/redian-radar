@@ -33,7 +33,10 @@ class CreatorFeedTests(unittest.TestCase):
         cls.enterClassContext(mock.patch.object(cls.radar,'DATA',root))
         cls.path = root / 'radar.sqlite3'
         assert 'Application Support/BaokuanRadar' not in str(cls.path), 'Tests must never touch production DB'
-        with sqlite3.connect('file:/Users/m3air/Library/Application Support/BaokuanRadar/radar.sqlite3?mode=ro', uri=True) as source:
+        prod_db = Path.home() / 'Library/Application Support/BaokuanRadar/radar.sqlite3'
+        if not prod_db.is_file():
+            raise unittest.SkipTest('未找到本机快照库')
+        with sqlite3.connect(prod_db.as_uri() + '?mode=ro', uri=True) as source:
             with sqlite3.connect(cls.path) as target:
                 source.backup(target)
         cls.latest = importlib.import_module('latest')

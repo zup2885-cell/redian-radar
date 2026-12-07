@@ -1193,8 +1193,10 @@ def _event_sort_key(ev):
 
 
 def videos_payload(db, pid):
+    import viral_prob
     init_schema(db)
     track = track_key(db, pid)
+    persona = workbench.persona(db, pid)
     general = None if track == '汽车' else _general_context(db, pid)
     direction_map = DIRECTION_MAP if general is None else {d['id']: d for d in general[0]}
     now_ep = now_cst().timestamp()
@@ -1232,12 +1234,15 @@ def videos_payload(db, pid):
             angles = build_angles(title, directions)
         else:
             _, directions, angles, _ = _general_story(title, '', general)
-        items.append({
+        item = {
             'id': ident,
             'aweme_id': vid,
             'title': title,
             'one': title,
             'author': author,
+            'author_sec_uid': raw.get('author_sec_uid') or '',
+            'followers': raw.get('followers'),
+            'cover': safe_url(raw.get('cover')) or '',
             'url': safe_url(raw.get('url')) or ('https://www.douyin.com/video/' + vid),
             'likes': raw.get('likes'),
             'comments': raw.get('comments'),
@@ -1258,7 +1263,9 @@ def videos_payload(db, pid):
             'comment_sample_count': lib_info['comment_sample_count'],
             'fav': ident in saved_map,
             'saved_id': saved_map.get(ident),
-        })
+        }
+        item.update(viral_prob.score_low_fan_video(item, persona=persona))
+        items.append(item)
     account = radar.account(db)
     return {
         'items': items,
@@ -1274,8 +1281,10 @@ def videos_payload(db, pid):
 
 
 def build(db, pid):
+    import viral_prob
     init_schema(db)
     auto = is_auto_profile(db,pid)
+    persona = workbench.persona(db, pid)
     general = None if auto else _general_context(db,pid)
     directions = list(DIRECTIONS) if auto else general[0]
     direction_map = {d['id']: d for d in directions}
@@ -1352,20 +1361,21 @@ def build(db, pid):
             'fav': r['id'] in saved_map,
             'saved_id': saved_map.get(r['id']),
         }
+        ev.update(viral_prob.score_hot_event(ev, persona=persona, is_auto=auto))
         events.append(ev)
 
     if auto:
-        events.sort(key=_event_sort_key, reverse=True)
+        events.sort(key=lambda e: (e['priority_score'], *_event_sort_key(e)), reverse=True)
     else:
         matched = sorted((e for e in events if e['track_match']),
-                         key=lambda e: (e['_track_score'], *_event_sort_key(e)), reverse=True)
+                         key=lambda e: (e['priority_score'], e['_track_score'], *_event_sort_key(e)), reverse=True)
         cross_track = sorted((e for e in events if not e['track_match']),
-                             key=lambda e: (*_event_sort_key(e), -(e['hot_rank'] or 1000)), reverse=True)
+                             key=lambda e: (e['priority_score'], *_event_sort_key(e), -(e['hot_rank'] or 1000)), reverse=True)
         shortlist = matched + cross_track[:max(0, 8-len(matched))]
         included = {e['id'] for e in shortlist}
         events = shortlist + [e for e in events if e['fav'] and e['id'] not in included]
     for event in events:
-        event.pop('_track_score')
+        event.pop('_track_score', None)
 
     run_row = db.execute(
         "select * from track_hot_runs where profile_id=? and kind='events'",

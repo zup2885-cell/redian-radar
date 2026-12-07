@@ -165,11 +165,28 @@ def recommendations(db, pid, videos):
     return topics
 
 
-def topic_card(topic, videos):
+def topic_card(topic, videos, persona=None):
+    import viral_prob
     doc = topic['document']
     refs = [reference(v) for v in videos if v['id'] in topic['source_ids']]
+    prob = doc.get('viral_prob')
+    formula = doc.get('viral_formula', '')
+    if not isinstance(prob, int) or not 1 <= prob <= 100:
+        ref_likes = refs[0]['like'] if refs and refs[0].get('like') is not None else 0
+        base = 74 if ref_likes >= 5000 else 66
+        sc = viral_prob.score_topic_suggestion(
+            f"{doc.get('title', '')} {doc.get('angle', '')}",
+            base_prob=base,
+            persona=persona,
+            source_label='选题库',
+        )
+        prob = sc['viral_prob']
+        formula = sc['viral_formula']
     return dict(id=topic['id'], title=doc['title'], one=doc['title'], source='我的选题',
                 angle=doc.get('angle', ''), opening=doc.get('opening', ''), why=doc.get('reason', ''),
+                note=doc['note'] if 'note' in doc else (topic.get('creator_notes') or topic.get('result_notes', '')),
+                viral_prob=prob, viral_level='high' if prob >= 75 else ('mid' if prob >= 55 else 'low'),
+                viral_formula=formula,
                 videos=refs, url=refs[0]['url'] if refs else '', fav=True, saved_id=topic['id'],
                 date=topic['created_at'][:10], source_ids=topic['source_ids'], stage=topic['stage'],
                 published_url=topic.get('published_url', ''), result_notes=topic.get('result_notes', ''),
@@ -210,9 +227,10 @@ def hot_items(db, pid, day):
 
 def home(db, pid):
     vs = library(db, pid)
+    persona = workbench.persona(db, pid)
     favs = []
     for t in saved_topics(db, pid):
-        card = topic_card(t, vs)
+        card = topic_card(t, vs, persona=persona)
         favs.append(dict(id=t['id'], source_id=t['id'], kind='topic', title=t['document']['title'],
                          days=max(0, (date.fromisoformat(radar.today()) - date.fromisoformat(t['created_at'][:10])).days),
                          used=t['stage'] in ('ready', 'producing', 'published', 'reviewed'), snapshot=card))
@@ -268,8 +286,8 @@ def all_data(db, pid):
     saved=saved_topics(db,pid)
     vb=video_breakdown.build(db,pid,videos)
     all_videos=vb['items']
-    cards=[topic_card(t,all_videos) for t in saved]
     p=workbench.profile(db,pid)
+    cards=[topic_card(t,all_videos,persona=p) for t in saved]
     project_id=prefs(db,pid).get('project_id')
     project=next((t for t in saved if t['id']==project_id),None)
     return dict(ok=True,profile_id=pid,ip=dict(name=p['name'],stage=p['field']),
@@ -348,6 +366,24 @@ def read(db, route, query, job):
         return dict(ok=True, monitor=all_data(db, pid)['monitor'])
     if route == '/account-snapshots':
         return dict(ok=True,metrics=own_metrics(db,pid),items=[dict(r) for r in db.execute('select * from studio_account_snapshots where profile_id=? order by day desc',(pid,))])
+    if route == '/survey/state':
+        import topic_survey
+        return dict(ok=True, **topic_survey.state(db, pid))
+    if route == '/survey/report':
+        import topic_survey
+        rep = topic_survey.get_report(db, pid, query.get('id', ''))
+        if not rep:
+            raise ValueError('找不到这份调研报告')
+        return dict(ok=True, report=rep, plain_text=topic_survey.to_plain_report(rep))
+    if route == '/lowfan/state':
+        import topic_survey
+        return dict(ok=True, **topic_survey.lowfan_state(db, pid))
+    if route == '/comments/state':
+        import topic_survey
+        return dict(ok=True, **topic_survey.comments_state(db, pid, query.get('video_id', '')))
+    if route == '/comments/video':
+        import topic_survey
+        return dict(ok=True, **topic_survey.video_comments_panel(db, pid, query.get('video_id', '')))
     raise ValueError('找不到这个功能')
 
 
@@ -565,7 +601,12 @@ def mutate(db, route, body, method='POST'):
     if route == '/topics/edit':
         topic = workbench.get_topic(db, body.get('id'))
         if topic['profile_id'] != pid:raise ValueError('找不到这个选题')
-        return workbench.save_topic(db, dict(profile_id=pid, id=topic['id'], document=body.get('document'),**{k:body[k] for k in ('stage','published_url','result_notes') if k in body}))
+        doc_val = body.get('document')
+        if 'note' in body:
+            base_doc = dict(doc_val if isinstance(doc_val, dict) else (topic.get('document') or {}))
+            base_doc['note'] = workbench.text(body.get('note') or '', '备注', 500)
+            doc_val = base_doc
+        return workbench.save_topic(db, dict(profile_id=pid, id=topic['id'], document=doc_val,**{k:body[k] for k in ('stage','published_url','result_notes') if k in body}))
     if route == '/topics/fav':
         if type(body.get('fav')) is not bool:
             raise ValueError('收藏状态不正确')
@@ -574,8 +615,13 @@ def mutate(db, route, body, method='POST'):
         item = _resolve_topic_item(data, ident)
         if body['fav']:
             if not item:raise ValueError('找不到这条选题')
+            doc_fav = dict(title=item['title'],angle=item.get('angle',''),opening=item.get('opening',''),reason=item.get('why',''))
+            if isinstance(item.get('viral_prob'), int):
+                doc_fav['viral_prob'] = item['viral_prob']
+            if item.get('viral_formula'):
+                doc_fav['viral_formula'] = str(item['viral_formula'])[:300]
             topic, added = store(db,pid,item['title'],ident,item.get('video_id'),item.get('topic_index'),
-                dict(title=item['title'],angle=item.get('angle',''),opening=item.get('opening',''),reason=item.get('why','')),
+                doc_fav,
                 regenerated=item.get('regenerated',False))
             return dict(ok=True,id=topic['id'],added_count=int(added))
         tid = (item or {}).get('saved_id') or ident
@@ -593,14 +639,37 @@ def mutate(db, route, body, method='POST'):
         valid_vids = {v['id'] for v in data['library']} | {v['id'] for v in (data.get('video_breakdown') or {}).get('items', [])}
         if ref_vid and ref_vid not in valid_vids:
             ref_vid = None
+        opening = workbench.text(body.get('opening', ''), '开场口播', 400) if body.get('opening') else ''
+        angle = workbench.text(body.get('angle', ''), '切入角度', 500) if body.get('angle') else ''
+        note = workbench.text(body.get('note', ''), '备注', 500) if body.get('note') else ''
+        raw_vp = body.get('viral_prob')
+        vp_val = int(raw_vp) if type(raw_vp) is int and 1 <= raw_vp <= 100 else (item.get('viral_prob') if isinstance((item or {}).get('viral_prob'), int) else None)
+        vf_val = workbench.text(body.get('viral_formula', ''), '概率依据', 300) if body.get('viral_formula') else (item or {}).get('viral_formula', '')
+        outline = [workbench.text(x, '提纲', 200) for x in (body.get('outline') or []) if str(x or '').strip()][:10] if isinstance(body.get('outline'), list) else []
         tid=(item or {}).get('saved_id')
         if tid:
             topic=workbench.get_topic(db,tid)
-            topic=workbench.save_topic(db,dict(profile_id=pid,id=tid,stage='ready',document=dict(topic['document'],title=name)))
+            doc_patch = dict(topic['document'], title=name)
+            if opening: doc_patch['opening'] = opening
+            if angle: doc_patch['angle'] = angle
+            if outline: doc_patch['outline'] = outline
+            if note: doc_patch['note'] = note
+            if vp_val is not None: doc_patch['viral_prob'] = vp_val
+            if vf_val: doc_patch['viral_formula'] = vf_val
+            topic=workbench.save_topic(db,dict(profile_id=pid,id=tid,stage='ready',document=doc_patch))
         else:
+            doc_new = dict(
+                title=name,
+                angle=angle or (item or {}).get('angle',''),
+                opening=opening or (item or {}).get('opening',''),
+                reason=(item or {}).get('why',''),
+            )
+            if outline: doc_new['outline'] = outline
+            if note: doc_new['note'] = note
+            if vp_val is not None: doc_new['viral_prob'] = vp_val
+            if vf_val: doc_new['viral_formula'] = vf_val
             topic,_=store(db,pid,name,(item or {}).get('id',''),(item or {}).get('video_id') or ref_vid,(item or {}).get('topic_index'),
-                dict(title=name,angle=(item or {}).get('angle',''),opening=(item or {}).get('opening',''),
-                     reason=(item or {}).get('why','')), regenerated=(item or {}).get('regenerated',False))
+                doc_new, regenerated=(item or {}).get('regenerated',False))
             topic=workbench.save_topic(db,dict(profile_id=pid,id=topic['id'],stage='ready',
                 document=dict(topic['document'],title=name)))
         put_prefs(db,pid,project_id=topic['id'])
@@ -638,11 +707,14 @@ def mutate(db, route, body, method='POST'):
         else:workbench.save_profile(db,old)
         return dict(ok=True,id=ident)
     if route == '/accounts':
-        row=monitor.add_creator(db,dict(profile_id=pid,url=body.get('url')))
-        if body.get('name'):
-            name=workbench.text(body['name'],'账号名',60,True)
-            db.execute('update monitored_creators set display_name=? where id=?',(name,row['id']));db.commit()
-        return dict(ok=True,id=row['id'])
+        resolved=monitor.resolve_creator_input(db,pid,body.get('url'))
+        row=monitor.add_creator(db,dict(profile_id=pid,url=resolved['url']))
+        custom_name=workbench.text(body['name'],'账号名',60,True) if body.get('name') else ''
+        fallback_name='' if row.get('display_name') else (resolved.get('name') or '')
+        chosen=custom_name or fallback_name
+        if chosen:
+            db.execute('update monitored_creators set display_name=? where id=?',(chosen,row['id']));db.commit()
+        return dict(ok=True,id=row['id'],url=resolved['url'])
     if route.startswith('/accounts/'):
         ident=route.rsplit('/',1)[-1]
         if method == 'DELETE':

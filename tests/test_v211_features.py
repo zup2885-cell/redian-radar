@@ -337,7 +337,7 @@ class V211Features(unittest.TestCase):
         self.assertEqual(request('GET','/nested/asset.js'),(200,b'asset','no-store'))
         for path in ('/../private.js','/%2e%2e/private.js','/alias.js','/nested'):
             self.assertEqual(request('GET',path)[0],404)
-        self.assertEqual(json.loads(request('GET','/api/health')[1])['version'],'2.11.0')
+        self.assertEqual(json.loads(request('GET','/api/health')[1])['version'],'2.14.0')
         jobs = ['/api/studio/recommendations/regenerate','/api/studio/own-account/sync-public']
         with patch.object(self.server,'start_job',side_effect=[True,False,True,False]):
             for route in jobs:

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import statistics
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,7 @@ import latest
 import monitor
 import radar
 import today_recommendations
+import viral_prob
 import workbench
 
 MAX_COVER_BYTES = 4 * 1024 * 1024
@@ -286,20 +288,53 @@ def cache_cover(db, video_id, url, fetcher=None):
     return True
 
 
+def _is_profile_video_authorized(db, pid, video_id):
+    if is_tracked_video(db, pid, video_id):
+        return True
+    if db.execute('select 1 from research_refs where profile_id=? and video_id=?', (pid, video_id)).fetchone():
+        return True
+    if db.execute('select 1 from breakdown_items where profile_id=? and video_id=?', (pid, video_id)).fetchone():
+        return True
+    if re.fullmatch(r'[A-Za-z0-9_-]{4,64}', video_id):
+        pat = f'%"{video_id}"%'
+        if db.execute('select 1 from track_video_results where profile_id=? and document like ? limit 1', (pid, pat)).fetchone():
+            return True
+        if db.execute('select 1 from survey_search_cache where profile_id=? and items_json like ? limit 1', (pid, pat)).fetchone():
+            return True
+    return False
+
+
+def _fallback_cover_url(db, pid, video_id):
+    row = db.execute('select cover from videos where aweme_id=?', (video_id,)).fetchone()
+    url = (row['cover'] or '').strip() if row else ''
+    if url:
+        return url
+    import json
+    for r in db.execute('select items_json from survey_search_cache where profile_id=? order by fetched_at desc limit 24', (pid,)):
+        try:
+            items = json.loads(r['items_json'] or '[]')
+        except (ValueError, TypeError):
+            continue
+        for it in items:
+            if isinstance(it, dict) and str(it.get('aweme_id') or it.get('id') or '') == video_id:
+                c = str(it.get('cover') or '').strip()
+                if c:
+                    return c
+    return ''
+
+
 def get_cover(db, pid, video_id, fetch=True, fetcher=None):
     workbench.profile(db, pid)
     if not isinstance(video_id, str) or not video_id:
         raise ValueError('找不到这条作品的封面。')
-    has_ref = db.execute('select 1 from research_refs where profile_id=? and video_id=?', (pid, video_id)).fetchone()
-    if not is_tracked_video(db, pid, video_id) and not has_ref:
+    if not _is_profile_video_authorized(db, pid, video_id):
         raise ValueError('找不到这条作品的封面。')
     cached = db.execute('select mime,image,observed_at from video_covers where video_id=?', (video_id,)).fetchone()
     if cached:
         return dict(mime=cached['mime'], image=bytes(cached['image']), observed_at=cached['observed_at'])
     if not fetch or os.environ.get('BAOKUAN_DISABLE_COVER_FETCH') == '1':
         return None
-    row = db.execute('select cover from videos where aweme_id=?', (video_id,)).fetchone()
-    url = (row['cover'] or '').strip() if row else ''
+    url = _fallback_cover_url(db, pid, video_id)
     if not url:
         return None
     now = time.time()
@@ -407,6 +442,23 @@ def build(db, pid, videos, creators):
         'select source_id,topic_id from studio_topic_sources where profile_id=?', (pid,))}
 
     per_creator = {}
+    creator_likes = defaultdict_likes = {}
+    for row in tracked:
+        vid = row['video_id']
+        cid = row['creator_id']
+        v = video_map.get(vid)
+        if not v:
+            continue
+        lk = today_recommendations.number(v.get('like'))
+        if isinstance(lk, int) and lk > 0:
+            defaultdict_likes.setdefault(cid, []).append(lk)
+    creator_medians = {
+        cid: int(round(statistics.median(vals)))
+        for cid, vals in defaultdict_likes.items()
+        if len(vals) >= 2
+    }
+    persona = workbench.persona(db, pid)
+
     items = []
     for row in tracked:
         vid = row['video_id']
@@ -433,7 +485,8 @@ def build(db, pid, videos, creators):
         if epoch is not None and epoch > stat['latest_epoch']:
             stat['latest_epoch'] = epoch
             stat['latest_at'] = published_at
-        items.append(dict(
+        med_likes = creator_medians.get(cid)
+        entry = dict(
             id=vid,
             creator_id=cid,
             creator_name=c['name'],
@@ -455,6 +508,7 @@ def build(db, pid, videos, creators):
             favorites=today_recommendations.number(v.get('fav')),
             shares=today_recommendations.number(v.get('shares')),
             duration=today_recommendations.number(v.get('dur')),
+            median_likes=med_likes,
             sample_count=insight.get('sample_count', 0),
             comment_insights=insight,
             topics=topics,
@@ -462,7 +516,9 @@ def build(db, pid, videos, creators):
             checked_at=slot.get('checked_at') or c.get('last') or '',
             source_note=v.get('source_note') or '',
             has_report=bool(v.get('report')),
-        ))
+        )
+        entry.update(viral_prob.score_creator_video(entry, median_likes=med_likes, persona=persona))
+        items.append(entry)
 
     creator_cards = []
     issues = []
@@ -482,10 +538,13 @@ def build(db, pid, videos, creators):
             name=c['name'],
             url=c.get('url') or '',
             avatar=c.get('avatar') or '',
+            followers=c.get('followers'),
+            signature=c.get('signature') or '',
             enabled=bool(c.get('enabled')),
             status=c.get('status') or ('已启用' if c.get('enabled') else '已暂停'),
             video_count=stat['total'],
             unread_count=stat['unread'],
+            median_likes=creator_medians.get(cid),
             latest_published_at=stat['latest_at'],
             latest_published_epoch=stat['latest_epoch'] if stat['latest_epoch'] > 0 else None,
             checked_at=checked_at,
